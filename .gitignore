@@ -424,3 +424,15 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# =====================================
+# UDM_08 - Private Application Data
+# =====================================
+
+**/accounts.json
+**/accounts.json.*
+**/client.config.json
+**/server.config.json
+**/credentials.json
+**/data-private/
+**/test-data-private/
