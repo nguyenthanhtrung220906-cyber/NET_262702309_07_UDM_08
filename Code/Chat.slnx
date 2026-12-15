@@ -1,0 +1,17 @@
+<Solution>
+  <Folder Name="/Client/">
+    <Project Path="Client/Chat.Client.csproj" />
+  </Folder>
+  <Folder Name="/LoadTester/">
+    <Project Path="LoadTester/Chat.LoadTester.csproj" />
+  </Folder>
+  <Folder Name="/Server/">
+    <Project Path="Server/Chat.Server.csproj" />
+  </Folder>
+  <Folder Name="/Shared/">
+    <Project Path="Shared/Chat.Shared.csproj" />
+  </Folder>
+  <Folder Name="/Tests/">
+    <Project Path="Tests/Chat.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,2 @@
+# Local account provisioning
+Placeholder for the approved local provisioning tool and usage instructions. Implement as assigned; reuse the agreed password hashing and account schema. Do not store credentials, actual accounts.json or private logs here. No account-management GUI or remote API.
