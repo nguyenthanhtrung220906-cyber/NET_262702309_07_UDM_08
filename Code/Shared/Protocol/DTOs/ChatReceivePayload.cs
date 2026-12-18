@@ -1,6 +1,9 @@
+using Chat.Shared.Models;
+
 namespace Chat.Shared.Protocol.DTOs;
 
-// TODO: Implement according to UDM_08 specification and assigned task.
+//du lieu tin nhan duoc server gui ve client
 public class ChatReceivePayload
 {
+    public required ChatMessage Message { get; init; }
 }
