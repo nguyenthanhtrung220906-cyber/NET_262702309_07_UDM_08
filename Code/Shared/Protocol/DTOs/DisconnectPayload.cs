@@ -1,6 +1,6 @@
 namespace Chat.Shared.Protocol.DTOs;
 
-// TODO: Implement according to UDM_08 specification and assigned task.
+//payload rong cho yeu cau ngat ket noi
 public class DisconnectPayload
 {
 }
