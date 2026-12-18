@@ -1,6 +1,9 @@
 namespace Chat.Shared.Protocol.DTOs;
 
-// TODO: Implement according to UDM_08 specification and assigned task.
+//yeu cau gui tin nhan van ban
 public class ChatSendRequest
 {
+    public required Guid ReceiverId { get; init; }
+
+    public required string Content { get; init; }
 }

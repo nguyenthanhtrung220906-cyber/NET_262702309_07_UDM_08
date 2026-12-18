@@ -1,6 +1,9 @@
+using Chat.Shared.Models;
+
 namespace Chat.Shared.Protocol.DTOs;
 
-// TODO: Implement according to UDM_08 specification and assigned task.
+//phan hoi thiet lap ho so thanh cong
 public class ProfileOkResponse
 {
+    public required UserInfo User { get; init; }
 }

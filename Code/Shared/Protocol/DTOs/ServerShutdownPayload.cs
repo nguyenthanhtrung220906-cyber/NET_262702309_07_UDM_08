@@ -1,6 +1,7 @@
 namespace Chat.Shared.Protocol.DTOs;
 
-// TODO: Implement according to UDM_08 specification and assigned task.
+//thong bao server se ngat ket noi voi client
 public class ServerShutdownPayload
 {
+    public required string Reason { get; init; } //ly do server ngat ket noi
 }
