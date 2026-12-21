@@ -45,6 +45,10 @@ public static class ProtocolConstants
     public static readonly TimeSpan FrameCompletionTimeout =
         TimeSpan.FromSeconds(10);
 
+    // Thoi gian toi da cho quyen ghi vao socket
+    public static readonly TimeSpan SendLockTimeout =
+    TimeSpan.FromSeconds(5);
+
     public static readonly TimeSpan WriteTimeout =
         TimeSpan.FromSeconds(5);
 
