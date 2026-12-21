@@ -47,7 +47,7 @@ public static class ProtocolConstants
 
     // Thoi gian toi da cho quyen ghi vao socket
     public static readonly TimeSpan SendLockTimeout =
-    TimeSpan.FromSeconds(5);
+        TimeSpan.FromSeconds(5);
 
     public static readonly TimeSpan WriteTimeout =
         TimeSpan.FromSeconds(5);
