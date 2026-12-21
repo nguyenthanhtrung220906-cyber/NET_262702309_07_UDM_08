@@ -97,6 +97,88 @@ public static class PacketSerializer
         return packet;
     }
 
+
+    // Trich xuat RequestId khi packet khong the deserialize
+    public static bool TryExtractRequestId(
+        ReadOnlySpan<byte> data,
+        out Guid requestId)
+    {
+        requestId = Guid.Empty;
+
+        // Khong phan tich du lieu vuot gioi han giao thuc
+        if (data.Length < ProtocolConstants.MinPayloadSize
+            || data.Length > ProtocolConstants.MaxPayloadSize)
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument document =
+                JsonDocument.Parse(data.ToArray());
+
+            JsonElement root = document.RootElement;
+
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            bool found = false;
+            Guid candidate = Guid.Empty;
+
+            foreach (JsonProperty property
+                     in root.EnumerateObject())
+            {
+                // Tu choi ten RequestId sai quy tac camelCase
+                if (!property.NameEquals("requestId"))
+                {
+                    if (string.Equals(
+                        property.Name,
+                        "requestId",
+                        StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                // Khong chap nhan RequestId trung lap
+                if (found)
+                {
+                    return false;
+                }
+
+                found = true;
+
+                // RequestId phai la GUID hop le
+                if (property.Value.ValueKind
+                        != JsonValueKind.String
+                    || !property.Value.TryGetGuid(
+                        out candidate)
+                    || candidate == Guid.Empty)
+                {
+                    return false;
+                }
+            }
+
+            if (!found)
+            {
+                return false;
+            }
+
+            requestId = candidate;
+
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+
     // Chuyen payload JSON thanh DTO tuong ung
     public static TPayload DeserializePayload<TPayload>(
         Packet packet)
