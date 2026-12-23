@@ -59,4 +59,27 @@ public partial class EmojiPicker : UserControl
             EmojiSelected?.Invoke(this, emoji);
         }
     }
+    /// <summary>
+
+    /// </summary>
+    public static void InsertEmojiInto(TextBoxBase input, string emoji)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        if (string.IsNullOrEmpty(emoji))
+            return;
+
+        int selectionStart = input.SelectionStart;
+        int selectionLength = input.SelectionLength;
+
+        string currentText = input.Text;
+        input.Text = string.Concat(
+            currentText.AsSpan(0, selectionStart),
+            emoji,
+            currentText.AsSpan(selectionStart + selectionLength));
+
+        int newCaretPosition = selectionStart + emoji.Length;
+        input.SelectionStart = newCaretPosition;
+        input.SelectionLength = 0;
+    }
 }
