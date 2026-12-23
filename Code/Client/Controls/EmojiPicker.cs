@@ -81,5 +81,10 @@ public partial class EmojiPicker : UserControl
         int newCaretPosition = selectionStart + emoji.Length;
         input.SelectionStart = newCaretPosition;
         input.SelectionLength = 0;
+
+        if (input.CanFocus)
+        {
+            input.Focus();
+        }
     }
 }
