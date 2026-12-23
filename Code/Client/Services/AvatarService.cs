@@ -75,7 +75,11 @@ namespace Chat.Client.Services
                 using var temp = Image.FromStream(ms);
                 return new Bitmap(temp);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (
+                ex is ArgumentException or
+                IOException or
+                BadImageFormatException or
+                OutOfMemoryException)
             {
                 Debug.WriteLine($"[AvatarService] Failed to load resource {resourceName}: {ex.Message}");
                 return null;
