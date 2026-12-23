@@ -26,12 +26,11 @@ namespace Chat.Client.Services
 
         public Image GetAvatar(int avatarId)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
             int safeId = IsValidAvatarId(avatarId) ? avatarId : DefaultAvatarId;
 
             lock (_lock)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 if (_cache[safeId] is Image cached)
                     return cached;
 
