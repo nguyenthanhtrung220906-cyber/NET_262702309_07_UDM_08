@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 
 namespace Chat.Client.Services
 {
@@ -12,17 +13,13 @@ namespace Chat.Client.Services
         public const int DefaultAvatarId = 0;
         public const int AvatarCount = MaxAvatarId - MinAvatarId + 1;
 
-        private readonly string _avatarDirectory;
+        private const string ResourcePrefix = "Chat.Client.Resources.Avatars.";
+        private static readonly Assembly ResourceAssembly = typeof(AvatarService).Assembly;
+
         private readonly Image?[] _cache = new Image?[AvatarCount];
         private readonly object _lock = new();
         private Image? _fallbackPlaceholder;
         private bool _disposed;
-
-        public AvatarService(string? avatarDirectory = null)
-        {
-            _avatarDirectory = avatarDirectory
-                ?? Path.Combine(AppContext.BaseDirectory, "Resources", "Avatars");
-        }
 
         public static bool IsValidAvatarId(int avatarId)
             => avatarId is >= MinAvatarId and <= MaxAvatarId;
@@ -38,7 +35,7 @@ namespace Chat.Client.Services
                 if (_cache[safeId] is Image cached)
                     return cached;
 
-                Image? loaded = TryLoadFromFile(safeId);
+                Image? loaded = TryLoadFromResource(safeId);
                 if (loaded is not null)
                 {
                     _cache[safeId] = loaded;
@@ -51,7 +48,7 @@ namespace Chat.Client.Services
                     if (_cache[DefaultAvatarId] is Image defaultCached)
                         return defaultCached;
 
-                    Image? defaultLoaded = TryLoadFromFile(DefaultAvatarId);
+                    Image? defaultLoaded = TryLoadFromResource(DefaultAvatarId);
                     if (defaultLoaded is not null)
                     {
                         _cache[DefaultAvatarId] = defaultLoaded;
@@ -64,22 +61,24 @@ namespace Chat.Client.Services
             }
         }
 
-        private Image? TryLoadFromFile(int avatarId)
+        private Image? TryLoadFromResource(int avatarId)
         {
-            string filePath = Path.Combine(_avatarDirectory, $"avatar_{avatarId}.png");
-            if (!File.Exists(filePath))
+            string resourceName = $"{ResourcePrefix}avatar_{avatarId}.png";
+            using Stream? stream = ResourceAssembly.GetManifestResourceStream(resourceName);
+            if (stream is null)
                 return null;
 
             try
             {
-                byte[] bytes = File.ReadAllBytes(filePath);
-                using var ms = new MemoryStream(bytes);
+                using var ms = new MemoryStream();
+                stream.CopyTo(ms);
+                ms.Position = 0;
                 using var temp = Image.FromStream(ms);
                 return new Bitmap(temp);
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"[AvatarService] Failed to load {filePath}: {ex.Message}");
+                Debug.WriteLine($"[AvatarService] Failed to load resource {resourceName}: {ex.Message}");
                 return null;
             }
         }
