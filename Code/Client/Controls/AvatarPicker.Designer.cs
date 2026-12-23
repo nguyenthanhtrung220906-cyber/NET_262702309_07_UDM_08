@@ -1,13 +1,26 @@
-namespace Chat.Client.Controls;
-
-partial class AvatarPicker
+﻿#nullable enable
+namespace Chat.Client.Controls
 {
-    private void InitializeComponent()
+    partial class AvatarPicker
     {
-        SuspendLayout();
-        AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font;
-        Name = "AvatarPicker";
-        Size = new System.Drawing.Size(240, 64);
-        ResumeLayout(false);
+        private System.ComponentModel.IContainer? components = null;
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && (components != null))
+            {
+                components.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private void InitializeComponent()
+        {
+            this.SuspendLayout();
+            this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font;
+            this.Name = "AvatarPicker";
+            this.Size = new System.Drawing.Size(340, 180);
+            this.ResumeLayout(false);
+        }
     }
 }
