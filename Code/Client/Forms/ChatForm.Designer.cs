@@ -1,3 +1,5 @@
+using Chat.Client.Controls;
+
 namespace Chat.Client.Forms;
 
 partial class ChatForm
@@ -22,6 +24,16 @@ partial class ChatForm
     private Label _contactDetails = null!;
     private Panel _messagesPanel = null!;
     private Label _emptyConversation = null!;
+    private TableLayoutPanel _sessionLayout = null!;
+    private Label _connectionStatus = null!;
+    private Button _sessionButton = null!;
+    private ReplyPreview _replyPreview = null!;
+    private TableLayoutPanel _composerLayout = null!;
+    private TextBox _messageInput = null!;
+    private Button _emojiButton = null!;
+    private Button _sendButton = null!;
+    private Label _composerHint = null!;
+    private Label _lengthLabel = null!;
 
     private void InitializeComponent()
     {
@@ -45,6 +57,16 @@ partial class ChatForm
         _contactDetails = new Label();
         _messagesPanel = new Panel();
         _emptyConversation = new Label();
+        _sessionLayout = new TableLayoutPanel();
+        _connectionStatus = new Label();
+        _sessionButton = new Button();
+        _replyPreview = new ReplyPreview();
+        _composerLayout = new TableLayoutPanel();
+        _messageInput = new TextBox();
+        _emojiButton = new Button();
+        _sendButton = new Button();
+        _composerHint = new Label();
+        _lengthLabel = new Label();
         ((System.ComponentModel.ISupportInitialize)_profileAvatar).BeginInit();
         ((System.ComponentModel.ISupportInitialize)_contactAvatar).BeginInit();
         _mainLayout.SuspendLayout();
@@ -56,6 +78,8 @@ partial class ChatForm
         _contactsPanel.SuspendLayout();
         _contactHeader.SuspendLayout();
         _messagesPanel.SuspendLayout();
+        _sessionLayout.SuspendLayout();
+        _composerLayout.SuspendLayout();
         SuspendLayout();
 
         // _mainLayout
@@ -92,6 +116,7 @@ partial class ChatForm
         _sidebarLayout.Controls.Add(_searchResultPanel, 0, 2);
         _sidebarLayout.Controls.Add(_contactsTitle, 0, 3);
         _sidebarLayout.Controls.Add(_contactsPanel, 0, 4);
+        _sidebarLayout.Controls.Add(_sessionLayout, 0, 5);
 
         // _conversationLayout
         _conversationLayout.Dock = DockStyle.Fill;
@@ -108,6 +133,8 @@ partial class ChatForm
         _conversationLayout.TabIndex = 1;
         _conversationLayout.Controls.Add(_contactHeader, 0, 0);
         _conversationLayout.Controls.Add(_messagesPanel, 0, 1);
+        _conversationLayout.Controls.Add(_replyPreview, 0, 2);
+        _conversationLayout.Controls.Add(_composerLayout, 0, 3);
 
         // _profileLayout
         _profileLayout.Dock = DockStyle.Fill;
@@ -317,6 +344,145 @@ partial class ChatForm
         _emptyConversation.Name = "_emptyConversation";
         _emptyConversation.TabIndex = 0;
 
+        // _sessionLayout
+        _sessionLayout.Dock = DockStyle.Fill;
+        _sessionLayout.Margin = new Padding(0);
+        _sessionLayout.BackColor = Color.FromArgb(245, 247, 252);
+        _sessionLayout.ColumnCount = 2;
+        _sessionLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        _sessionLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 128F));
+        _sessionLayout.RowCount = 1;
+        _sessionLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        _sessionLayout.Padding = new Padding(14, 14, 14, 14);
+        _sessionLayout.Name = "_sessionLayout";
+        _sessionLayout.TabIndex = 5;
+        _sessionLayout.Controls.Add(_connectionStatus, 0, 0);
+        _sessionLayout.Controls.Add(_sessionButton, 1, 0);
+
+        // _connectionStatus
+        _connectionStatus.Dock = DockStyle.Fill;
+        _connectionStatus.Margin = new Padding(0);
+        _connectionStatus.AutoEllipsis = true;
+        _connectionStatus.ForeColor = Color.FromArgb(80, 95, 118);
+        _connectionStatus.Text = "Chưa kết nối";
+        _connectionStatus.TextAlign = ContentAlignment.MiddleLeft;
+        _connectionStatus.UseMnemonic = false;
+        _connectionStatus.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+        _connectionStatus.Name = "_connectionStatus";
+        _connectionStatus.TabIndex = 0;
+
+        // _sessionButton
+        _sessionButton.Dock = DockStyle.Fill;
+        _sessionButton.Margin = new Padding(0);
+        _sessionButton.BackColor = Color.FromArgb(239, 242, 255);
+        _sessionButton.Cursor = Cursors.Hand;
+        _sessionButton.Enabled = false;
+        _sessionButton.FlatAppearance.BorderSize = 0;
+        _sessionButton.FlatStyle = FlatStyle.Flat;
+        _sessionButton.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+        _sessionButton.ForeColor = Color.FromArgb(64, 70, 180);
+        _sessionButton.Text = "Đăng nhập lại";
+        _sessionButton.UseVisualStyleBackColor = false;
+        _sessionButton.Name = "_sessionButton";
+        _sessionButton.TabIndex = 1;
+
+        // _replyPreview
+        _replyPreview.Dock = DockStyle.Fill;
+        _replyPreview.Margin = new Padding(0);
+        _replyPreview.Size = new Size(758, 64);
+        _replyPreview.Visible = false;
+        _replyPreview.Name = "_replyPreview";
+        _replyPreview.TabIndex = 2;
+
+        // _composerLayout
+        _composerLayout.Dock = DockStyle.Fill;
+        _composerLayout.Margin = new Padding(0);
+        _composerLayout.BackColor = Color.White;
+        _composerLayout.ColumnCount = 3;
+        _composerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        _composerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 76F));
+        _composerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86F));
+        _composerLayout.RowCount = 2;
+        _composerLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        _composerLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32F));
+        _composerLayout.Padding = new Padding(18, 16, 18, 6);
+        _composerLayout.Name = "_composerLayout";
+        _composerLayout.TabIndex = 3;
+        _composerLayout.Controls.Add(_messageInput, 0, 0);
+        _composerLayout.Controls.Add(_emojiButton, 1, 0);
+        _composerLayout.Controls.Add(_sendButton, 2, 0);
+        _composerLayout.Controls.Add(_composerHint, 0, 1);
+        _composerLayout.SetColumnSpan(_composerHint, 2);
+        _composerLayout.Controls.Add(_lengthLabel, 2, 1);
+
+        // _messageInput
+        _messageInput.Dock = DockStyle.Fill;
+        _messageInput.Margin = new Padding(0, 0, 12, 0);
+        _messageInput.AccessibleName = "Nội dung tin nhắn";
+        _messageInput.AcceptsReturn = true;
+        _messageInput.BorderStyle = BorderStyle.FixedSingle;
+        _messageInput.Enabled = false;
+        _messageInput.Font = new Font("Segoe UI", 11F);
+        _messageInput.Multiline = true;
+        _messageInput.PlaceholderText = "Nhập tin nhắn…";
+        _messageInput.ScrollBars = ScrollBars.Vertical;
+        _messageInput.Name = "_messageInput";
+        _messageInput.TabIndex = 0;
+
+        // _emojiButton
+        _emojiButton.Dock = DockStyle.Fill;
+        _emojiButton.Margin = new Padding(0, 0, 8, 0);
+        _emojiButton.BackColor = Color.FromArgb(239, 242, 255);
+        _emojiButton.Cursor = Cursors.Hand;
+        _emojiButton.Enabled = false;
+        _emojiButton.FlatAppearance.BorderSize = 0;
+        _emojiButton.FlatStyle = FlatStyle.Flat;
+        _emojiButton.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+        _emojiButton.ForeColor = Color.FromArgb(64, 70, 180);
+        _emojiButton.Text = "Emoji";
+        _emojiButton.UseVisualStyleBackColor = false;
+        _emojiButton.Name = "_emojiButton";
+        _emojiButton.TabIndex = 1;
+
+        // _sendButton
+        _sendButton.Dock = DockStyle.Fill;
+        _sendButton.Margin = new Padding(0);
+        _sendButton.BackColor = Color.FromArgb(239, 242, 255);
+        _sendButton.Cursor = Cursors.Hand;
+        _sendButton.Enabled = false;
+        _sendButton.FlatAppearance.BorderSize = 0;
+        _sendButton.FlatStyle = FlatStyle.Flat;
+        _sendButton.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+        _sendButton.ForeColor = Color.FromArgb(64, 70, 180);
+        _sendButton.Text = "Gửi";
+        _sendButton.UseVisualStyleBackColor = false;
+        _sendButton.Name = "_sendButton";
+        _sendButton.TabIndex = 2;
+
+        // _composerHint
+        _composerHint.Dock = DockStyle.Fill;
+        _composerHint.Margin = new Padding(0);
+        _composerHint.AutoEllipsis = true;
+        _composerHint.ForeColor = Color.FromArgb(80, 95, 118);
+        _composerHint.Text = "Chưa kết nối";
+        _composerHint.TextAlign = ContentAlignment.MiddleLeft;
+        _composerHint.UseMnemonic = false;
+        _composerHint.Font = new Font("Segoe UI", 9F);
+        _composerHint.Name = "_composerHint";
+        _composerHint.TabIndex = 3;
+
+        // _lengthLabel
+        _lengthLabel.Dock = DockStyle.Fill;
+        _lengthLabel.Margin = new Padding(0);
+        _lengthLabel.AutoEllipsis = true;
+        _lengthLabel.ForeColor = Color.FromArgb(80, 95, 118);
+        _lengthLabel.Text = "";
+        _lengthLabel.TextAlign = ContentAlignment.MiddleRight;
+        _lengthLabel.UseMnemonic = false;
+        _lengthLabel.Font = new Font("Segoe UI", 9F);
+        _lengthLabel.Name = "_lengthLabel";
+        _lengthLabel.TabIndex = 4;
+
         // ChatForm
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -332,6 +498,9 @@ partial class ChatForm
 
         ((System.ComponentModel.ISupportInitialize)_profileAvatar).EndInit();
         ((System.ComponentModel.ISupportInitialize)_contactAvatar).EndInit();
+        _composerLayout.ResumeLayout(false);
+        _composerLayout.PerformLayout();
+        _sessionLayout.ResumeLayout(false);
         _messagesPanel.ResumeLayout(false);
         _contactHeader.ResumeLayout(false);
         _contactsPanel.ResumeLayout(false);
