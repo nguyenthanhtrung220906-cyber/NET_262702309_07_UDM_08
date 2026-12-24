@@ -194,6 +194,226 @@ public sealed class FrameCodecTests
     }
 
     [TestMethod]
+    [DataRow(0)]
+    [DataRow(ProtocolConstants.MaxPayloadSize + 1)]
+    public void EncodeFrame_OutOfRangePayloadLength_ThrowsArgumentOutOfRangeException_TC048_TC049(int payloadLength)
+    {
+        byte[] payload = new byte[payloadLength];
+
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => FrameCodec.EncodeFrame(payload));
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(3)]
+    [DataRow(5)]
+    public void DecodePayloadLength_WrongHeaderByteCount_ThrowsArgumentException(int headerByteCount)
+    {
+        byte[] header = new byte[headerByteCount];
+
+        Assert.ThrowsExactly<ArgumentException>(() => FrameCodec.DecodePayloadLength(header));
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(-1)]
+    [DataRow(int.MinValue)]
+    [DataRow(ProtocolConstants.MaxPayloadSize + 1)]
+    [DataRow(int.MaxValue)]
+    public void DecodePayloadLength_OutOfRangeHeaderLength_ThrowsInvalidDataException_TC048_TC049(int declaredLength)
+    {
+        byte[] header = CreateRawHeader(declaredLength);
+
+        Assert.ThrowsExactly<InvalidDataException>(() => FrameCodec.DecodePayloadLength(header));
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(-1)]
+    [DataRow(int.MinValue)]
+    [DataRow(ProtocolConstants.MaxPayloadSize + 1)]
+    [DataRow(int.MaxValue)]
+    public async Task ReadFrameAsync_InvalidHeaderLength_RejectsBeforeAllocation_TC048_TC049(int declaredLength)
+    {
+        byte[] headerOnly = CreateRawHeader(declaredLength);
+        using var stream = new MemoryStream(headerOnly);
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => FrameCodec.ReadFrameAsync(stream));
+    }
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(2)]
+    [DataRow(3)]
+    public async Task ReadFrameAsync_TruncatedHeader_ThrowsEndOfStreamException_TC050(int availableHeaderBytes)
+    {
+        byte[] partialHeader = CreateRawHeader(16)[..availableHeaderBytes];
+        using var stream = new MemoryStream(partialHeader);
+
+        await Assert.ThrowsExactlyAsync<EndOfStreamException>(() => FrameCodec.ReadFrameAsync(stream));
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(1)]
+    [DataRow(9)]
+    public async Task ReadFrameAsync_TruncatedPayload_ThrowsEndOfStreamException_TC050(int availablePayloadBytes)
+    {
+        byte[] header = CreateRawHeader(10);
+        byte[] partialPayload = new byte[availablePayloadBytes];
+        byte[] truncatedFrame = [.. header, .. partialPayload];
+
+        using var stream = new MemoryStream(truncatedFrame);
+
+        await Assert.ThrowsExactlyAsync<EndOfStreamException>(() => FrameCodec.ReadFrameAsync(stream));
+    }
+
+    [TestMethod]
+    public async Task ReadFrameAsync_NoIdleTimeoutBeforeFirstByte_SucceedsWhenFrameArrivesLater()
+    {
+        byte[] expectedPayload = Encoding.UTF8.GetBytes("ready-session-idle-then-send");
+        byte[] wireFrame = FrameCodec.EncodeFrame(expectedPayload);
+
+        // Cho byte dau tien lau hon ngan sach hoan tat frame, sau do nhan lien tuc
+        using var stream = new DelayedReadStream(
+            wireFrame,
+            chunkSizes: [1],
+            firstReadDelay: TimeSpan.FromMilliseconds(350),
+            subsequentReadDelay: TimeSpan.Zero);
+
+        byte[]? actual = await FrameCodec.ReadFrameAsync(
+            stream,
+            frameCompletionTimeout: TimeSpan.FromMilliseconds(200));
+
+        Assert.IsNotNull(actual);
+        CollectionAssert.AreEqual(expectedPayload, actual);
+    }
+
+    [TestMethod]
+    public async Task ReadFrameAsync_SlowTrickleExceedingSharedCompletionBudget_ThrowsTimeoutException()
+    {
+        byte[] wireFrame = FrameCodec.EncodeFrame(Encoding.UTF8.GetBytes("0123456789"));
+
+        // Moi lan doc sau chi tre 60ms (< 180ms), nhung tong thoi gian vuot qua ngan sach 180ms
+        using var stream = new DelayedReadStream(
+            wireFrame,
+            chunkSizes: [1],
+            firstReadDelay: TimeSpan.Zero,
+            subsequentReadDelay: TimeSpan.FromMilliseconds(60));
+
+        await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
+            FrameCodec.ReadFrameAsync(stream, frameCompletionTimeout: TimeSpan.FromMilliseconds(180)));
+    }
+
+    [TestMethod]
+    public async Task WriteFrameAndPacketAsync_SlowDestinationStream_ThrowsTimeoutException()
+    {
+        using var blockingStream = new BlockingWriteStream();
+        byte[] payload = Encoding.UTF8.GetBytes("blocked-write");
+
+        await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
+            FrameCodec.WriteFrameAsync(blockingStream, payload, writeTimeout: TimeSpan.FromMilliseconds(150)));
+
+        Packet packet = PacketSerializer.CreatePacket(MessageType.Disconnect, new DisconnectPayload());
+
+        await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
+            FrameCodec.WritePacketAsync(blockingStream, packet, writeTimeout: TimeSpan.FromMilliseconds(150)));
+    }
+
+    [TestMethod]
+    public async Task ReadAndWriteFrameAsync_PreCanceledToken_ThrowsOperationCanceledException()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        using var stream = new MemoryStream(FrameCodec.EncodeFrame(Encoding.UTF8.GetBytes("data")));
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            FrameCodec.ReadFrameAsync(stream, TimeSpan.FromSeconds(1), cts.Token));
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            FrameCodec.WriteFrameAsync(stream, Encoding.UTF8.GetBytes("data"), TimeSpan.FromSeconds(1), cts.Token));
+    }
+
+    [TestMethod]
+    public async Task ReadFrameAsync_ExternalCancellationMidFrame_PreservesOperationCanceledException()
+    {
+        using var stream = new MidFrameBlockingReadStream(firstByte: 0x00);
+        using var cts = new CancellationTokenSource();
+
+        Task<byte[]?> readTask = FrameCodec.ReadFrameAsync(
+            stream,
+            frameCompletionTimeout: TimeSpan.FromSeconds(5),
+            cancellationToken: cts.Token);
+
+        await stream.SecondReadEntered.WaitAsync(TimeSpan.FromSeconds(2));
+        cts.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => readTask);
+    }
+
+    [TestMethod]
+    public async Task WriteFrameAsync_ExternalCancellationDuringWrite_PreservesOperationCanceledException()
+    {
+        using var stream = new BlockingWriteStream();
+        using var cts = new CancellationTokenSource();
+
+        Task writeTask = FrameCodec.WriteFrameAsync(
+            stream,
+            Encoding.UTF8.GetBytes("cancel-me"),
+            writeTimeout: TimeSpan.FromSeconds(5),
+            cancellationToken: cts.Token);
+
+        await stream.WriteEntered.WaitAsync(TimeSpan.FromSeconds(2));
+        cts.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => writeTask);
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(-1)]
+    public async Task ReadAndWriteAsync_NonPositiveTimeout_ThrowsArgumentOutOfRangeException(int timeoutMs)
+    {
+        TimeSpan invalidTimeout = TimeSpan.FromMilliseconds(timeoutMs);
+        using var stream = new MemoryStream();
+        byte[] payload = Encoding.UTF8.GetBytes("x");
+        Packet packet = PacketSerializer.CreatePacket(MessageType.Disconnect, new DisconnectPayload());
+
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+            FrameCodec.ReadFrameAsync(stream, invalidTimeout));
+
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+            FrameCodec.ReadPacketAsync(stream, invalidTimeout));
+
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+            FrameCodec.WriteFrameAsync(stream, payload, invalidTimeout));
+
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(() =>
+            FrameCodec.WritePacketAsync(stream, packet, invalidTimeout));
+    }
+
+    [TestMethod]
+    public async Task ReadAndWriteAsync_NullArguments_ThrowsArgumentNullException()
+    {
+        using var stream = new MemoryStream();
+        byte[] payload = Encoding.UTF8.GetBytes("x");
+        Packet packet = PacketSerializer.CreatePacket(MessageType.Disconnect, new DisconnectPayload());
+
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(() =>
+            FrameCodec.ReadFrameAsync(null!));
+
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(() =>
+            FrameCodec.WriteFrameAsync(null!, payload));
+
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(() =>
+            FrameCodec.WritePacketAsync(null!, packet));
+
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(() =>
+            FrameCodec.WritePacketAsync(stream, null!));
+    }
+
+    [TestMethod]
     public async Task TcpLoopback_WriteAndReadPacketAsync_VietnameseAndEmojiRoundTrip()
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -317,6 +537,39 @@ public sealed class FrameCodecTests
         Assert.AreEqual(SampleRequestId, correlatedId);
     }
 
+    [TestMethod]
+    public async Task TcpLoopback_PeerFinMidFrame_ThrowsEndOfStreamException_TC050()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        (TcpClient client, TcpClient server) = await CreateLoopbackPairAsync(cts.Token);
+        using var _ = client;
+        using var __ = server;
+
+        byte[] partialFrame = [.. CreateRawHeader(32), 0x7B, 0x22, 0x61];
+        await client.GetStream().WriteAsync(partialFrame, cts.Token);
+        await client.GetStream().FlushAsync(cts.Token);
+        client.Client.Shutdown(SocketShutdown.Send);
+
+        await Assert.ThrowsExactlyAsync<EndOfStreamException>(() =>
+            FrameCodec.ReadFrameAsync(server.GetStream(), TimeSpan.FromSeconds(2), cts.Token));
+    }
+
+    [TestMethod]
+    public async Task TcpLoopback_PartialFrameStall_ThrowsTimeoutException()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        (TcpClient client, TcpClient server) = await CreateLoopbackPairAsync(cts.Token);
+        using var _ = client;
+        using var __ = server;
+
+        byte[] incompleteHeader = [0x00, 0x00];
+        await client.GetStream().WriteAsync(incompleteHeader, cts.Token);
+        await client.GetStream().FlushAsync(cts.Token);
+
+        await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
+            FrameCodec.ReadFrameAsync(server.GetStream(), TimeSpan.FromMilliseconds(150), cts.Token));
+    }
+
     private static async Task<(TcpClient Client, TcpClient Server)> CreateLoopbackPairAsync(
         CancellationToken cancellationToken)
     {
@@ -419,6 +672,164 @@ public sealed class FrameCodecTests
             return toCopy;
         }
 
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class DelayedReadStream : Stream
+    {
+        private readonly byte[] _data;
+        private readonly int[] _chunkSizes;
+        private readonly TimeSpan _firstReadDelay;
+        private readonly TimeSpan _subsequentReadDelay;
+        private int _position;
+        private int _chunkIndex;
+        private int _readCount;
+
+        public DelayedReadStream(
+            byte[] data,
+            int[] chunkSizes,
+            TimeSpan firstReadDelay,
+            TimeSpan subsequentReadDelay)
+        {
+            _data = data;
+            _chunkSizes = chunkSizes;
+            _firstReadDelay = firstReadDelay;
+            _subsequentReadDelay = subsequentReadDelay;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _data.Length;
+
+        public override long Position
+        {
+            get => _position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            TimeSpan delay = _readCount == 0 ? _firstReadDelay : _subsequentReadDelay;
+            _readCount++;
+
+            if (delay > TimeSpan.Zero)
+            {
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+
+            int remaining = _data.Length - _position;
+            if (remaining <= 0 || buffer.Length == 0)
+            {
+                return 0;
+            }
+
+            int maxChunk = _chunkSizes[_chunkIndex % _chunkSizes.Length];
+            _chunkIndex++;
+
+            int toCopy = Math.Min(remaining, Math.Min(buffer.Length, maxChunk));
+            _data.AsSpan(_position, toCopy).CopyTo(buffer.Span);
+            _position += toCopy;
+            return toCopy;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class MidFrameBlockingReadStream : Stream
+    {
+        private readonly byte _firstByte;
+        private readonly TaskCompletionSource _secondReadEntered =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private bool _returnedFirstByte;
+
+        public MidFrameBlockingReadStream(byte firstByte)
+        {
+            _firstByte = firstByte;
+        }
+
+        public Task SecondReadEntered => _secondReadEntered.Task;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+
+        public override void Flush()
+        {
+        }
+
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!_returnedFirstByte)
+            {
+                _returnedFirstByte = true;
+                buffer.Span[0] = _firstByte;
+                return 1;
+            }
+
+            _secondReadEntered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+            return 0;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class BlockingWriteStream : Stream
+    {
+        private readonly TaskCompletionSource _writeEntered =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task WriteEntered => _writeEntered.Task;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+
+        public override void Flush()
+        {
+        }
+
+        public override async ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            _writeEntered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+        }
+
+        public override Task WriteAsync(
+            byte[] buffer,
+            int offset,
+            int count,
+            CancellationToken cancellationToken)
+        {
+            return WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
