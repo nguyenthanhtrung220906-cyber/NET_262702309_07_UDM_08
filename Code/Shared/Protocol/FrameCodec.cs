@@ -31,17 +31,41 @@ public static class FrameCodec
         return payloadLength;
     }
 
-    public static async Task WriteFrameAsync(
+    public static Task WriteFrameAsync(
         Stream stream,
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken = default)
     {
+        return WriteFrameAsync(stream, payload, ProtocolConstants.WriteTimeout, cancellationToken);
+    }
+
+    public static async Task WriteFrameAsync(
+        Stream stream,
+        ReadOnlyMemory<byte> payload,
+        TimeSpan writeTimeout,
+        CancellationToken cancellationToken = default)
+    {
         ArgumentNullException.ThrowIfNull(stream);
+        ValidateTimeout(writeTimeout, nameof(writeTimeout));
         cancellationToken.ThrowIfCancellationRequested();
 
         byte[] frame = EncodeFrame(payload.Span);
-        await stream.WriteAsync(frame.AsMemory(), cancellationToken).ConfigureAwait(false);
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(writeTimeout);
+
+        try
+        {
+            await stream.WriteAsync(frame.AsMemory(), timeoutCts.Token).ConfigureAwait(false);
+            await stream.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex)
+            when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Timed out after {writeTimeout.TotalSeconds:0.###}s while writing frame.",
+                ex);
+        }
     }
 
     public static Task WritePacketAsync(
@@ -49,19 +73,38 @@ public static class FrameCodec
         Packet packet,
         CancellationToken cancellationToken = default)
     {
+        return WritePacketAsync(stream, packet, ProtocolConstants.WriteTimeout, cancellationToken);
+    }
+
+    public static Task WritePacketAsync(
+        Stream stream,
+        Packet packet,
+        TimeSpan writeTimeout,
+        CancellationToken cancellationToken = default)
+    {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(packet);
+        ValidateTimeout(writeTimeout, nameof(writeTimeout));
         cancellationToken.ThrowIfCancellationRequested();
 
         byte[] payload = PacketSerializer.Serialize(packet);
-        return WriteFrameAsync(stream, payload, cancellationToken);
+        return WriteFrameAsync(stream, payload, writeTimeout, cancellationToken);
+    }
+
+    public static Task<byte[]?> ReadFrameAsync(
+        Stream stream,
+        CancellationToken cancellationToken = default)
+    {
+        return ReadFrameAsync(stream, ProtocolConstants.FrameCompletionTimeout, cancellationToken);
     }
 
     public static async Task<byte[]?> ReadFrameAsync(
         Stream stream,
+        TimeSpan frameCompletionTimeout,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
+        ValidateTimeout(frameCompletionTimeout, nameof(frameCompletionTimeout));
         cancellationToken.ThrowIfCancellationRequested();
 
         byte[] header = new byte[ProtocolConstants.HeaderSize];
@@ -75,32 +118,54 @@ public static class FrameCodec
             return null;
         }
 
-        if (firstRead < ProtocolConstants.HeaderSize)
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(frameCompletionTimeout);
+
+        try
         {
+            if (firstRead < ProtocolConstants.HeaderSize)
+            {
+                await ReadExactAsync(
+                    stream,
+                    header.AsMemory(firstRead, ProtocolConstants.HeaderSize - firstRead),
+                    "frame header",
+                    timeoutCts.Token).ConfigureAwait(false);
+            }
+
+            int payloadLength = DecodePayloadLength(header);
+
+            byte[] payload = new byte[payloadLength];
             await ReadExactAsync(
                 stream,
-                header.AsMemory(firstRead, ProtocolConstants.HeaderSize - firstRead),
-                "frame header",
-                cancellationToken).ConfigureAwait(false);
+                payload.AsMemory(),
+                "frame payload",
+                timeoutCts.Token).ConfigureAwait(false);
+
+            return payload;
         }
+        catch (OperationCanceledException ex)
+            when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Timed out after {frameCompletionTimeout.TotalSeconds:0.###}s while completing frame read.",
+                ex);
+        }
+    }
 
-        int payloadLength = DecodePayloadLength(header);
-
-        byte[] payload = new byte[payloadLength];
-        await ReadExactAsync(
-            stream,
-            payload.AsMemory(),
-            "frame payload",
-            cancellationToken).ConfigureAwait(false);
-
-        return payload;
+    public static Task<Packet?> ReadPacketAsync(
+        Stream stream,
+        CancellationToken cancellationToken = default)
+    {
+        return ReadPacketAsync(stream, ProtocolConstants.FrameCompletionTimeout, cancellationToken);
     }
 
     public static async Task<Packet?> ReadPacketAsync(
         Stream stream,
+        TimeSpan frameCompletionTimeout,
         CancellationToken cancellationToken = default)
     {
-        byte[]? payload = await ReadFrameAsync(stream, cancellationToken).ConfigureAwait(false);
+        byte[]? payload = await ReadFrameAsync(stream, frameCompletionTimeout, cancellationToken)
+            .ConfigureAwait(false);
         if (payload is null)
         {
             return null;
@@ -152,6 +217,17 @@ public static class FrameCodec
         {
             throw new InvalidDataException(
                 $"Invalid frame payload length {payloadLength}. Allowed range is {ProtocolConstants.MinPayloadSize}..{ProtocolConstants.MaxPayloadSize} bytes.");
+        }
+    }
+
+    private static void ValidateTimeout(TimeSpan timeout, string paramName)
+    {
+        if (timeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                paramName,
+                timeout,
+                "Timeout must be greater than zero.");
         }
     }
 }
