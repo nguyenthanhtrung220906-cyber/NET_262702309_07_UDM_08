@@ -1,3 +1,4 @@
+using System;
 using Chat.Server.Accounts;
 using Chat.Shared.Models;
 using Chat.Shared.Protocol;
@@ -9,31 +10,53 @@ public sealed class AuthenticationHandler
 {
     private readonly AccountStore _accountStore;
     private readonly LoginRateLimiter _rateLimiter;
+    private readonly Func<Guid, bool> _tryReserveAccount;
 
     public AuthenticationHandler(
         AccountStore accountStore,
-        LoginRateLimiter rateLimiter)
+        LoginRateLimiter rateLimiter,
+        Func<Guid, bool> tryReserveAccount)
     {
         _accountStore = accountStore
             ?? throw new ArgumentNullException(nameof(accountStore));
 
         _rateLimiter = rateLimiter
             ?? throw new ArgumentNullException(nameof(rateLimiter));
+
+        _tryReserveAccount = tryReserveAccount
+            ?? throw new ArgumentNullException(nameof(tryReserveAccount));
     }
 
-    public AuthenticationResult Authenticate(LoginRequest request)
+    public AuthenticationResult Authenticate(
+        LoginRequest request,
+        string ipAddress)
     {
         ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(ipAddress);
 
-        if (string.IsNullOrWhiteSpace(request.Username) ||
-            string.IsNullOrWhiteSpace(request.Password))
+        string ip = ipAddress.Trim();
+
+        // Kiểm tra giới hạn đăng nhập theo IP.
+        if (_rateLimiter.IsIpRateLimited(ip))
         {
+            return AuthenticationResult.Failed(
+                ErrorCodes.LoginRateLimit);
+        }
+
+        string username = request.Username?.Trim() ?? string.Empty;
+        string password = request.Password ?? string.Empty;
+
+        // Dữ liệu trống vẫn được tính là một lần thất bại theo IP.
+        if (string.IsNullOrWhiteSpace(username) ||
+            string.IsNullOrWhiteSpace(password))
+        {
+            _rateLimiter.RecordFailedIpAttempt(ip);
+
             return AuthenticationResult.Failed(
                 ErrorCodes.InvalidCredentials);
         }
 
-        string username = request.Username.Trim();
-
+        // Kiểm tra giới hạn theo username.
         if (_rateLimiter.IsRateLimited(username))
         {
             return AuthenticationResult.Failed(
@@ -43,20 +66,31 @@ public sealed class AuthenticationHandler
         AccountRecord? account =
             _accountStore.FindByUsername(username);
 
+        // Kiểm tra tài khoản và mật khẩu.
         if (account is null ||
             !PasswordHasher.VerifyPassword(
-                request.Password,
+                password,
                 account.PasswordSalt,
                 account.PasswordHash,
                 account.PasswordIterations))
         {
             _rateLimiter.RecordFailedAttempt(username);
+            _rateLimiter.RecordFailedIpAttempt(ip);
 
             return AuthenticationResult.Failed(
                 ErrorCodes.InvalidCredentials);
         }
 
+        // Giữ tài khoản bằng cơ chế atomic reservation.
+        if (!_tryReserveAccount(account.UserId))
+        {
+            return AuthenticationResult.Failed(
+                ErrorCodes.AccountInUse);
+        }
+
+        // Đăng nhập thành công: xóa bộ đếm thất bại.
         _rateLimiter.Reset(username);
+        _rateLimiter.ResetIp(ip);
 
         UserInfo user = new()
         {
