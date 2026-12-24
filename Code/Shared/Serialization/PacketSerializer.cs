@@ -1,5 +1,7 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Unicode;
 using Chat.Shared.Models;
 using Chat.Shared.Protocol;
 using Chat.Shared.Protocol.DTOs;
@@ -88,6 +90,12 @@ public static class PacketSerializer
     {
         ValidateSize(data.Length);
 
+        if (!Utf8.IsValid(data))
+        {
+            throw new JsonException(
+                "Payload contains invalid UTF-8 bytes.");
+        }
+
         Packet packet =
             JsonSerializer.Deserialize<Packet>(data, Options)
             ?? throw new JsonException("Packet cannot be null.");
@@ -97,7 +105,6 @@ public static class PacketSerializer
         return packet;
     }
 
-
     // Trich xuat RequestId khi packet khong the deserialize
     public static bool TryExtractRequestId(
         ReadOnlySpan<byte> data,
@@ -105,9 +112,10 @@ public static class PacketSerializer
     {
         requestId = Guid.Empty;
 
-        // Khong phan tich du lieu vuot gioi han giao thuc
+        // Khong phan tich du lieu vuot gioi han giao thuc hoac UTF-8 khong hop le
         if (data.Length < ProtocolConstants.MinPayloadSize
-            || data.Length > ProtocolConstants.MaxPayloadSize)
+            || data.Length > ProtocolConstants.MaxPayloadSize
+            || !Utf8.IsValid(data))
         {
             return false;
         }
@@ -176,8 +184,12 @@ public static class PacketSerializer
         {
             return false;
         }
+        catch (InvalidOperationException ex)
+            when (ex.InnerException is DecoderFallbackException)
+        {
+            return false;
+        }
     }
-
 
     // Chuyen payload JSON thanh DTO tuong ung
     public static TPayload DeserializePayload<TPayload>(
@@ -248,7 +260,17 @@ public static class PacketSerializer
         Packet packet,
         Type payloadType)
     {
-        ValidateUniqueProperties(packet.Payload);
+        try
+        {
+            ValidateUniqueProperties(packet.Payload);
+        }
+        catch (InvalidOperationException ex)
+            when (ex.InnerException is DecoderFallbackException)
+        {
+            throw new JsonException(
+                "Payload contains invalid Unicode text.",
+                ex);
+        }
 
         object payload = packet.Payload.Deserialize(
             payloadType,

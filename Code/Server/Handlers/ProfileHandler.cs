@@ -64,6 +64,10 @@ public sealed class ProfileHandler
                 return ProfileSetupResult.Failed(
                     ErrorCodes.InvalidAvatar);
 
+            case ProfileUpdateStatus.StorageError:
+                return ProfileSetupResult.Failed(
+                    ErrorCodes.StorageError);
+
             default:
                 return ProfileSetupResult.Failed(
                     ErrorCodes.InvalidRequest);

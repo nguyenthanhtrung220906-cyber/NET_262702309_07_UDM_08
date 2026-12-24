@@ -4,15 +4,6 @@ using Chat.Shared.Protocol;
 
 namespace Chat.Server.Accounts;
 
-public enum ProfileUpdateStatus
-{
-    Success,
-    UserNotFound,
-    AlreadyCompleted,
-    InvalidName,
-    InvalidAvatar
-}
-
 /// <summary>
 /// Stores and retrieves server-side account records.
 /// </summary>
@@ -21,7 +12,6 @@ public sealed class AccountStore
     private readonly object _lock = new();
     private readonly SemaphoreSlim _fileSemaphore = new(1, 1);
     private readonly string _filePath;
-
     private readonly List<AccountRecord> _accounts = [];
 
     private readonly Dictionary<string, AccountRecord> _byUsername =
@@ -61,9 +51,13 @@ public sealed class AccountStore
     {
         ArgumentNullException.ThrowIfNull(username);
 
+        string normalizedUsername = username.Trim();
+
         lock (_lock)
         {
-            return _byUsername.TryGetValue(username, out var account)
+            return _byUsername.TryGetValue(
+                normalizedUsername,
+                out var account)
                 ? Clone(account)
                 : null;
         }
@@ -91,6 +85,48 @@ public sealed class AccountStore
         }
     }
 
+    public bool Add(AccountRecord account)
+    {
+        ArgumentNullException.ThrowIfNull(account);
+        return AddMany([account]);
+    }
+
+    /// <summary>
+    /// Adds multiple accounts and saves them in one operation.
+    /// No in-memory changes are published if saving fails.
+    /// </summary>
+    public bool AddMany(IEnumerable<AccountRecord> accounts)
+    {
+        ArgumentNullException.ThrowIfNull(accounts);
+
+        List<AccountRecord> newAccounts = [];
+
+        foreach (var account in accounts)
+        {
+            ValidateAccount(account);
+            newAccounts.Add(Clone(account));
+        }
+
+        if (newAccounts.Count == 0)
+            return false;
+
+        lock (_lock)
+        {
+            var combined = _accounts
+                .Select(Clone)
+                .Concat(newAccounts)
+                .ToList();
+                ValidateUniqueAccounts(combined);
+            SaveToFile(combined);
+            ReplaceAccounts(combined);
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Completes a user's profile and persists the changes.
+    /// </summary>
     public ProfileUpdateStatus TryCompleteProfile(
         Guid userId,
         string? displayName,
@@ -101,84 +137,65 @@ public sealed class AccountStore
 
         lock (_lock)
         {
-            if (!_byUserId.TryGetValue(userId, out var account))
+            if (!_byUserId.TryGetValue(userId, out var existing))
                 return ProfileUpdateStatus.UserNotFound;
 
-            if (account.ProfileCompleted)
+            if (existing.ProfileCompleted)
                 return ProfileUpdateStatus.AlreadyCompleted;
 
-            if (string.IsNullOrWhiteSpace(displayName) ||
-                displayName.Trim().Length >
-                ProtocolConstants.MaxDisplayNameLength)
+            string normalizedName = (displayName ?? string.Empty)
+                .Trim()
+                .Normalize(NormalizationForm.FormC);
+
+            if (normalizedName.Length <
+                    ProtocolConstants.MinDisplayNameLength ||
+                normalizedName.Length >
+                    ProtocolConstants.MaxDisplayNameLength ||
+                normalizedName.Any(char.IsControl))
             {
                 return ProfileUpdateStatus.InvalidName;
             }
 
             if (avatarId < ProtocolConstants.MinAvatarId ||
                 avatarId > ProtocolConstants.MaxAvatarId)
-                {
+            {
                 return ProfileUpdateStatus.InvalidAvatar;
             }
 
-            AccountRecord updated = Clone(account);
+            List<AccountRecord> updatedAccounts =
+                _accounts.Select(Clone).ToList();
 
-            updated.DisplayName = displayName.Trim();
-            updated.AvatarId = avatarId;
-            updated.ProfileCompleted = true;
+            AccountRecord account = updatedAccounts.First(
+                item => item.UserId == userId);
 
-            List<AccountRecord> updatedAccounts = _accounts
-                .Select(existing =>
-                    existing.UserId == userId
-                        ? Clone(updated)
-                        : Clone(existing))
-                .ToList();
+            account.DisplayName = normalizedName;
+            account.AvatarId = avatarId;
+            account.ProfileCompleted = true;
 
-            SaveToFile(updatedAccounts);
+            try
+            {
+                SaveToFile(updatedAccounts);
+            }
+            catch (IOException)
+            {
+                return ProfileUpdateStatus.StorageError;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return ProfileUpdateStatus.StorageError;
+            }
+
             ReplaceAccounts(updatedAccounts);
 
-            updatedAccount = Clone(updated);
+            updatedAccount = Clone(_byUserId[userId]);
 
             return ProfileUpdateStatus.Success;
         }
     }
 
-    public bool Add(AccountRecord account)
-    {
-        ArgumentNullException.ThrowIfNull(account);
-
-        return AddMany([account]);
-    }
-
-    public bool AddMany(IEnumerable<AccountRecord> accounts)
-    {
-        ArgumentNullException.ThrowIfNull(accounts);
-
-        List<AccountRecord> newAccounts = accounts
-            .Select(Clone)
-            .ToList();
-
-        if (newAccounts.Count == 0)
-            return false;
-
-        foreach (var account in newAccounts)
-            ValidateAccount(account);
-
-        lock (_lock)
-        {
-            var combined = _accounts
-                .Select(Clone)
-                .Concat(newAccounts)
-                .ToList();
-
-            ValidateUniqueAccounts(combined);
-
-            SaveToFile(combined);
-            ReplaceAccounts(combined);
-
-            return true;
-        }
-    }
-
+    /// <summary>
+    /// Saves the current account data safely.
+    /// </summary>
     public void Save()
     {
         lock (_lock)
@@ -201,12 +218,12 @@ public sealed class AccountStore
 
         string json = File.ReadAllText(_filePath);
 
-        List<AccountRecord>? loaded =
-            JsonSerializer.Deserialize<List<AccountRecord>>(
-                json,
-                JsonOptions);
+       List<AccountRecord>? loaded =
+    JsonSerializer.Deserialize<List<AccountRecord>>(
+        json,
+        JsonOptions);
 
-        if (loaded is null)
+if (loaded is null)
         {
             throw new InvalidDataException(
                 "Account data file is invalid or empty.");
@@ -266,10 +283,23 @@ public sealed class AccountStore
         }
         finally
         {
-            if (tempFile is not null && File.Exists(tempFile))
-                File.Delete(tempFile);
-
-            _fileSemaphore.Release();
+            try
+            {
+                if (tempFile is not null && File.Exists(tempFile))
+                    File.Delete(tempFile);
+            }
+            catch (IOException)
+            {
+                // Temporary-file cleanup must not block semaphore release.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Temporary-file cleanup must not block semaphore release.
+            }
+            finally
+            {
+                _fileSemaphore.Release();
+            }
         }
     }
 
@@ -305,13 +335,22 @@ public sealed class AccountStore
         foreach (var account in accounts)
         {
             if (!usernames.Add(account.Username))
-                throw new InvalidDataException("Duplicate username found.");
+            {
+                throw new InvalidDataException(
+                    "Duplicate username found in account data.");
+            }
 
             if (!uids.Add(account.Uid))
-                throw new InvalidDataException("Duplicate UID found.");
+            {
+                throw new InvalidDataException(
+                    "Duplicate UID found in account data.");
+            }
 
             if (!userIds.Add(account.UserId))
-                throw new InvalidDataException("Duplicate UserId found.");
+            {
+                throw new InvalidDataException(
+                    "Duplicate UserId found in account data.");
+            }
         }
     }
 
@@ -332,44 +371,83 @@ public sealed class AccountStore
         if (string.IsNullOrEmpty(account.Username) ||
             account.Username.Length < ProtocolConstants.MinUsernameLength ||
             account.Username.Length > ProtocolConstants.MaxUsernameLength ||
+
             !account.Username.All(c =>
+
                 c is >= 'a' and <= 'z' ||
+
                 c is >= 'A' and <= 'Z' ||
+
                 c is >= '0' and <= '9' ||
+
                 c == '_'))
+
         {
+
             throw new InvalidDataException("Invalid username.");
+
         }
 
         if (account.PasswordSalt is null ||
-            account.PasswordHash is null)
+
+            account.PasswordSalt.Length != 16 ||
+
+            account.PasswordHash is null ||
+
+            account.PasswordHash.Length != 32 ||
+
+            account.PasswordIterations != 600_000)
+
         {
+
             throw new InvalidDataException("Invalid password data.");
+
         }
 
         if (account.AvatarId < ProtocolConstants.MinAvatarId ||
+
             account.AvatarId > ProtocolConstants.MaxAvatarId)
+
         {
+
             throw new InvalidDataException("Invalid AvatarId.");
+
         }
 
-        if (account.DisplayName is null ||
-            account.DisplayName.Length >
-            ProtocolConstants.MaxDisplayNameLength)
+        if (string.IsNullOrWhiteSpace(account.DisplayName) ||
+
+            account.DisplayName.Length < ProtocolConstants.MinDisplayNameLength ||
+
+            account.DisplayName.Length > ProtocolConstants.MaxDisplayNameLength ||
+
+            account.DisplayName.Any(char.IsControl))
+
         {
+
             throw new InvalidDataException("Invalid display name.");
+
         }
+
     }
 
     private static AccountRecord Clone(AccountRecord account)
+
     {
+
         return new AccountRecord
+
         {
+
             UserId = account.UserId,
+
             Uid = account.Uid,
+
             Username = account.Username,
+
             PasswordSalt = account.PasswordSalt.ToArray(),
+
             PasswordHash = account.PasswordHash.ToArray(),
+
             PasswordIterations = account.PasswordIterations,
 
             DisplayName = account.DisplayName,
@@ -381,5 +459,29 @@ public sealed class AccountStore
         };
 
     }
+
+}
+
+/// <summary>
+
+/// Result status when completing a user profile.
+
+/// </summary>
+
+public enum ProfileUpdateStatus
+
+{
+
+    Success,
+
+    UserNotFound,
+
+    AlreadyCompleted,
+
+    InvalidName,
+
+    InvalidAvatar,
+
+    StorageError
 
 }
