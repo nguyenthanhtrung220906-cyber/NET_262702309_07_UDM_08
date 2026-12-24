@@ -12,7 +12,6 @@ public sealed class AccountStore
     private readonly object _lock = new();
     private readonly SemaphoreSlim _fileSemaphore = new(1, 1);
     private readonly string _filePath;
-
     private readonly List<AccountRecord> _accounts = [];
 
     private readonly Dictionary<string, AccountRecord> _byUsername =
@@ -52,9 +51,13 @@ public sealed class AccountStore
     {
         ArgumentNullException.ThrowIfNull(username);
 
+        string normalizedUsername = username.Trim();
+
         lock (_lock)
         {
-            return _byUsername.TryGetValue(username, out var account)
+            return _byUsername.TryGetValue(
+                normalizedUsername,
+                out var account)
                 ? Clone(account)
                 : null;
         }
@@ -85,7 +88,6 @@ public sealed class AccountStore
     public bool Add(AccountRecord account)
     {
         ArgumentNullException.ThrowIfNull(account);
-
         return AddMany([account]);
     }
 
@@ -97,15 +99,16 @@ public sealed class AccountStore
     {
         ArgumentNullException.ThrowIfNull(accounts);
 
-        List<AccountRecord> newAccounts = accounts
-            .Select(Clone)
-            .ToList();
+        List<AccountRecord> newAccounts = [];
+
+        foreach (var account in accounts)
+        {
+            ValidateAccount(account);
+            newAccounts.Add(Clone(account));
+        }
 
         if (newAccounts.Count == 0)
             return false;
-
-        foreach (var account in newAccounts)
-            ValidateAccount(account);
 
         lock (_lock)
         {
@@ -113,9 +116,7 @@ public sealed class AccountStore
                 .Select(Clone)
                 .Concat(newAccounts)
                 .ToList();
-
-            ValidateUniqueAccounts(combined);
-
+                ValidateUniqueAccounts(combined);
             SaveToFile(combined);
             ReplaceAccounts(combined);
 
@@ -213,10 +214,23 @@ public sealed class AccountStore
         }
         finally
         {
-            if (tempFile is not null && File.Exists(tempFile))
-                File.Delete(tempFile);
-
-            _fileSemaphore.Release();
+            try
+            {
+                if (tempFile is not null && File.Exists(tempFile))
+                    File.Delete(tempFile);
+            }
+            catch (IOException)
+            {
+                // Temporary-file cleanup must not block semaphore release.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Temporary-file cleanup must not block semaphore release.
+            }
+            finally
+            {
+                _fileSemaphore.Release();
+            }
         }
     }
 
@@ -298,7 +312,10 @@ public sealed class AccountStore
         }
 
         if (account.PasswordSalt is null ||
-            account.PasswordHash is null)
+            account.PasswordSalt.Length != 16 ||
+            account.PasswordHash is null ||
+            account.PasswordHash.Length != 32 ||
+            account.PasswordIterations != 600_000)
         {
             throw new InvalidDataException("Invalid password data.");
         }
@@ -309,9 +326,12 @@ public sealed class AccountStore
             throw new InvalidDataException("Invalid AvatarId.");
         }
 
-        if (account.DisplayName is null ||
-            account.DisplayName.Length >
-                ProtocolConstants.MaxDisplayNameLength)
+        if (string.IsNullOrWhiteSpace(account.DisplayName) ||
+            account.DisplayName.Length <
+                ProtocolConstants.MinDisplayNameLength ||
+                account.DisplayName.Length >
+                ProtocolConstants.MaxDisplayNameLength ||
+            account.DisplayName.Any(char.IsControl))
         {
             throw new InvalidDataException("Invalid display name.");
         }
