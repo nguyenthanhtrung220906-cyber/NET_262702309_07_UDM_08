@@ -21,15 +21,15 @@ public sealed class ProfileHandler
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        var status = _accountStore.TryCompleteProfile(
+        ProfileUpdateStatus status = _accountStore.TryCompleteProfile(
             userId,
             request.DisplayName,
             request.AvatarId,
             out AccountRecord? account);
 
-        switch (status.ToString())
+        switch (status)
         {
-            case "Success":
+            case ProfileUpdateStatus.Success:
                 if (account is null)
                     return ProfileSetupResult.Failed(
                         ErrorCodes.InvalidRequest);
@@ -43,21 +43,24 @@ public sealed class ProfileHandler
                 };
 
                 return ProfileSetupResult.Succeeded(
-                    new ProfileOkResponse { User = user });
+                    new ProfileOkResponse
+                    {
+                        User = user
+                    });
 
-            case "UserNotFound":
+            case ProfileUpdateStatus.UserNotFound:
                 return ProfileSetupResult.Failed(
                     ErrorCodes.UserNotFound);
 
-            case "AlreadyCompleted":
+            case ProfileUpdateStatus.AlreadyCompleted:
                 return ProfileSetupResult.Failed(
                     ErrorCodes.ProfileAlreadyCompleted);
 
-            case "InvalidName":
+            case ProfileUpdateStatus.InvalidName:
                 return ProfileSetupResult.Failed(
                     ErrorCodes.InvalidName);
 
-            case "InvalidAvatar":
+            case ProfileUpdateStatus.InvalidAvatar:
                 return ProfileSetupResult.Failed(
                     ErrorCodes.InvalidAvatar);
 
@@ -71,7 +74,9 @@ public sealed class ProfileHandler
 public sealed class ProfileSetupResult
 {
     public bool IsSuccess { get; private init; }
+
     public string? ErrorCode { get; private init; }
+
     public ProfileOkResponse? Response { get; private init; }
 
     private ProfileSetupResult() { }
