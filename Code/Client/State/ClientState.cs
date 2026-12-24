@@ -1,5 +1,6 @@
 using System.Globalization;
 using Chat.Shared.Models;
+using Chat.Shared.Protocol.DTOs;
 
 namespace Chat.Client.State;
 
@@ -12,7 +13,7 @@ public sealed class ClientState
     private static readonly StringComparer NameComparer =
         StringComparer.Create(CultureInfo.GetCultureInfo("vi-VN"), ignoreCase: true);
 
-    private readonly Dictionary<Guid, ContactState> _contacts = new();
+    private Dictionary<Guid, ContactState> _contacts = new();
 
     public UserInfo? CurrentUser { get; private set; }
 
@@ -37,6 +38,41 @@ public sealed class ClientState
     }
 
     public ContactState? FindContact(Guid userId) => _contacts.GetValueOrDefault(userId);
+
+    /// <summary>
+    /// Áp dụng toàn bộ USER_LIST trên luồng giao diện.
+    /// Trả về true khi đã nhận bản mới và cần cập nhật danh sách hiển thị.
+    /// </summary>
+    public bool ApplyUserList(UserListPayload snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (CurrentUser is null || snapshot.Revision <= OnlineRevision || snapshot.Users is null)
+            return false;
+
+        // Tạo danh sách riêng để gói không hợp lệ không làm thay đổi một phần dữ liệu.
+        var next = new Dictionary<Guid, ContactState>();
+        foreach (var user in snapshot.Users)
+        {
+            if (user is null || user.UserId == Guid.Empty)
+                return false;
+            if (user.UserId == CurrentUser.UserId)
+                continue;
+
+            bool opened = FindContact(user.UserId)?.HasOpenedChat == true;
+            next[user.UserId] = new ContactState(user, IsOnline: true, HasOpenedChat: opened);
+        }
+
+        // Người vắng mặt đã ngoại tuyến. Chỉ giữ liên hệ đã mở chat trong phiên.
+        foreach (var (id, contact) in _contacts)
+        {
+            if (contact.HasOpenedChat && !next.ContainsKey(id))
+                next.Add(id, contact with { IsOnline = false });
+        }
+
+        _contacts = next;
+        OnlineRevision = snapshot.Revision;
+        return true;
+    }
 
     /// <summary>
     /// Đánh dấu openChat khi mở chat hoặc nhận tin đầu tiên từ liên hệ.

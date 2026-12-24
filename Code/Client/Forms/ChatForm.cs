@@ -4,6 +4,7 @@ using Chat.Client.Services;
 using Chat.Client.State;
 using Chat.Shared.Models;
 using Chat.Shared.Protocol;
+using Chat.Shared.Protocol.DTOs;
 
 namespace Chat.Client.Forms;
 
@@ -11,10 +12,15 @@ public partial class ChatForm : Form
 {
     private readonly AvatarService _avatars = new();
     private readonly ToolStripDropDown _emojiMenu = new() { AutoSize = false };
-    private string? _ownUid;
+    private readonly int _uiThreadId = Environment.CurrentManagedThreadId;
+    private readonly SynchronizationContext _uiContext;
+    private readonly Dictionary<Guid, ContactItem> _contactItems = new();
+    private volatile ClientState _state = new();
     private Guid? _contactId;
     private bool _contactOnline;
     private ConnectionState _connectionState = ConnectionState.Disconnected;
+
+    public long OnlineRevision => _state.OnlineRevision;
 
     // Các thao tác của form được chuyển cho bên quản lý phiên và dịch vụ mạng.
     public event Action? LogoutRequested;
@@ -25,6 +31,7 @@ public partial class ChatForm : Form
     public ChatForm()
     {
         InitializeComponent();
+        _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         BindEmptyState(_contactsPanel, _noContacts);
         BindEmptyState(_messagesPanel, _emptyConversation);
         _uidLink.LinkClicked += CopyUid;
@@ -48,15 +55,103 @@ public partial class ChatForm : Form
 
     public void SetCurrentUser(UserInfo user)
     {
+        var session = new ClientState();
+        session.StartSession(user);
+        _state = session;
+        _uidInput.Clear();
+        RefreshContacts(null);
+
         _profileAvatar.Image = _avatars.GetAvatar(user.AvatarId);
         _profileName.Text = user.DisplayName;
-        _ownUid = user.Uid;
-        _uidLink.Text = $"UID {_ownUid}   (sao chép)";
+        _uidLink.Text = $"UID {user.Uid}   (sao chép)";
         _uidLink.Enabled = true;
+    }
+
+    /// <summary>Nhận USER_LIST từ dịch vụ mạng hoặc dữ liệu thử.</summary>
+    public void ApplyUserList(UserListPayload snapshot)
+    {
+        // Gói đang đợi trên luồng UI không được áp dụng sau khi đổi phiên.
+        var session = _state;
+        void Apply()
+        {
+            if (IsDisposed || Disposing || session != _state) return;
+            if (session.ApplyUserList(snapshot)) RefreshContacts(_contactId);
+        }
+
+        if (Environment.CurrentManagedThreadId == _uiThreadId)
+            Apply();
+        else
+            _uiContext.Post(_ => Apply(), null);
+    }
+
+    private void RefreshContacts(Guid? selectedId)
+    {
+        var contacts = _state.GetContacts();
+        _contactsPanel.SuspendLayout();
+        try
+        {
+            foreach (var id in _contactItems.Keys.Where(id => _state.FindContact(id) is null).ToArray())
+            {
+                _contactItems[id].Dispose();
+                _contactItems.Remove(id);
+            }
+
+            // WinForms xếp các hàng DockStyle.Top theo thứ tự Z ngược.
+            for (int i = contacts.Count - 1; i >= 0; i--)
+            {
+                var contact = contacts[i];
+                var user = contact.User;
+                if (!_contactItems.TryGetValue(user.UserId, out var item))
+                {
+                    item = new ContactItem { Dock = DockStyle.Top };
+                    item.ContactSelected += SelectContact;
+                    _contactItems.Add(user.UserId, item);
+                    _contactsPanel.Controls.Add(item);
+                }
+
+                item.Bind(contact, _avatars.GetAvatar(user.AvatarId), user.UserId == selectedId);
+                item.TabIndex = i;
+                _contactsPanel.Controls.SetChildIndex(item, contacts.Count - 1 - i);
+            }
+        }
+        finally
+        {
+            _contactsPanel.ResumeLayout(true);
+        }
+
+        DisplayActiveContact(selectedId is Guid activeId ? _state.FindContact(activeId) : null);
+    }
+
+    private void SelectContact(Guid userId)
+    {
+        if (_state.FindContact(userId) is { } contact)
+            SetActiveContact(contact.User, contact.IsOnline);
     }
 
     public void SetActiveContact(UserInfo? contact, bool isOnline)
     {
+        ContactState? active = null;
+        if (contact is not null)
+        {
+            var previous = _state.FindContact(contact.UserId);
+            active = _state.UpdateContact(contact, isOnline, openChat: true);
+            if (active is null) return;
+            if (previous?.User != contact || previous.IsOnline != isOnline)
+            {
+                RefreshContacts(contact.UserId);
+                return;
+            }
+        }
+
+        if (_contactId is Guid oldId) _contactItems[oldId].SetSelected(false);
+        if (contact is not null) _contactItems[contact.UserId].SetSelected(true);
+        DisplayActiveContact(active);
+    }
+
+    private void DisplayActiveContact(ContactState? active)
+    {
+        var contact = active?.User;
+        bool isOnline = active?.IsOnline == true;
         if (_contactId != contact?.UserId)
         {
             _messageInput.Clear();
@@ -87,7 +182,7 @@ public partial class ChatForm : Form
             ConnectionState.Authenticating => "Đang xác thực",
             ConnectionState.SettingUpProfile => "Đang tạo hồ sơ",
             ConnectionState.Disconnecting => "Đang ngắt kết nối",
-            _ => _ownUid is null ? "Chưa kết nối" : "Mất kết nối"
+            _ => _state.CurrentUser is null ? "Chưa kết nối" : "Mất kết nối"
         };
         _connectionStatus.ForeColor = connected ? Color.DarkGreen : Color.SaddleBrown;
         _sessionButton.Text = connected ? "Đăng xuất" : "Đăng nhập lại";
@@ -194,12 +289,13 @@ public partial class ChatForm : Form
 
     private void CopyUid(object? sender, LinkLabelLinkClickedEventArgs e)
     {
-        if (string.IsNullOrEmpty(_ownUid)) return;
+        var uid = _state.CurrentUser?.Uid;
+        if (string.IsNullOrEmpty(uid)) return;
 
         try
         {
-            Clipboard.SetText(_ownUid);
-            _uidLink.Text = $"UID {_ownUid}   (đã sao chép)";
+            Clipboard.SetText(uid);
+            _uidLink.Text = $"UID {uid}   (đã sao chép)";
         }
         catch (ExternalException)
         {
