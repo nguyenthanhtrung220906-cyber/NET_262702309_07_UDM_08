@@ -1,4 +1,4 @@
-using Chat.Shared.Protocol;
+﻿using Chat.Shared.Protocol;
 
 namespace Chat.Client.Networking;
 
@@ -18,32 +18,35 @@ public sealed class ReceiveDispatcher
 
         PacketReceived?.Invoke(packet);
 
-        switch (packet.Type)
+        if (string.IsNullOrWhiteSpace(packet.Type))
+            return;
+
+        switch (packet.Type.Trim().ToUpperInvariant())
         {
-            case PacketType.Ack:
+            case "ACK":
                 AckReceived?.Invoke(packet);
                 break;
 
-            case PacketType.Error:
+            case "ERROR":
                 ErrorReceived?.Invoke(packet);
                 break;
 
-            case PacketType.LoginOk:
-            case PacketType.ProfileOk:
+            case "LOGIN_OK":
+            case "PROFILE_OK":
                 AuthPacketReceived?.Invoke(packet);
                 break;
 
-            case PacketType.ChatDeliver:
-            case PacketType.ReplyDeliver:
-            case PacketType.ForwardDeliver:
+            case "CHAT_DELIVER":
+            case "REPLY_DELIVER":
+            case "FORWARD_DELIVER":
                 ChatPacketReceived?.Invoke(packet);
                 break;
 
-            case PacketType.SearchUserResult:
+            case "SEARCH_USER_RESULT":
                 SearchPacketReceived?.Invoke(packet);
                 break;
 
-            case PacketType.ServerShutdown:
+            case "SERVER_SHUTDOWN":
                 SystemPacketReceived?.Invoke(packet);
                 break;
         }
