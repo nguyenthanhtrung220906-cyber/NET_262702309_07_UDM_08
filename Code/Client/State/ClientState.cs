@@ -1,5 +1,6 @@
 using System.Globalization;
 using Chat.Shared.Models;
+using Chat.Shared.Protocol;
 using Chat.Shared.Protocol.DTOs;
 
 namespace Chat.Client.State;
@@ -7,7 +8,7 @@ namespace Chat.Client.State;
 // Trạng thái chỉ tồn tại trong phiên, tách khỏi hồ sơ công khai của Shared.
 public sealed record ContactState(UserInfo User, bool IsOnline, bool HasOpenedChat);
 
-/// <summary>Quản lý liên hệ của một phiên đăng nhập trên luồng giao diện.</summary>
+/// <summary>Quản lý liên hệ và lịch sử của một phiên đăng nhập trên luồng giao diện.</summary>
 public sealed class ClientState
 {
     private static readonly StringComparer NameComparer =
@@ -15,6 +16,12 @@ public sealed class ClientState
 
     private Dictionary<Guid, ContactState> _contacts = new();
 
+    private readonly Dictionary<Guid, Conversation> _conversations = new();
+    private readonly HashSet<Guid> _messageIds = new();
+    private readonly SortedSet<ChatMessage> _history = new(Conversation.BySequence);
+
+    public int ConversationCount => _conversations.Count;
+    public int ConfirmedMessageCount => _history.Count;
     public UserInfo? CurrentUser { get; private set; }
 
     // Revision 0 vẫn hợp lệ khi nhận USER_LIST đầu tiên.
@@ -35,6 +42,11 @@ public sealed class ClientState
         CurrentUser = null;
         OnlineRevision = -1;
         _contacts.Clear();
+        foreach (var conversation in _conversations.Values)
+            conversation.Clear();
+        _conversations.Clear();
+        _messageIds.Clear();
+        _history.Clear();
     }
 
     public ContactState? FindContact(Guid userId) => _contacts.GetValueOrDefault(userId);
@@ -70,6 +82,9 @@ public sealed class ClientState
         }
 
         _contacts = next;
+        // Mọi cuộc trò chuyện đều giữ một liên hệ, kể cả khi đã ngoại tuyến.
+        foreach (var (id, conversation) in _conversations)
+            conversation.Contact = next[id];
         OnlineRevision = snapshot.Revision;
         return true;
     }
@@ -93,7 +108,63 @@ public sealed class ClientState
 
         var contact = new ContactState(user, isOnline, hasOpenedChat);
         _contacts[user.UserId] = contact;
+        if (_conversations.TryGetValue(user.UserId, out var existing))
+            existing.Contact = contact;
+        else if (openChat)
+            _conversations.Add(user.UserId, new Conversation(contact));
         return contact;
+    }
+
+    public Conversation? FindConversation(Guid otherUserId) =>
+        _conversations.GetValueOrDefault(otherUserId);
+
+    /// <summary>Chỉ lưu tin đã được Server xác nhận qua CHAT_RECEIVE hoặc ACK.</summary>
+    public bool TryAddConfirmedMessage(ChatMessage message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        if (CurrentUser is null || message.MessageId == Guid.Empty || message.Sequence < 0
+            || message.SenderId == Guid.Empty || message.ReceiverId == Guid.Empty
+            || message.SenderId == message.ReceiverId || _messageIds.Contains(message.MessageId))
+            return false;
+
+        bool outgoing = message.SenderId == CurrentUser.UserId;
+        if (!outgoing && message.ReceiverId != CurrentUser.UserId) return false;
+
+        Guid otherId = outgoing ? message.ReceiverId : message.SenderId;
+        var contact = FindContact(otherId);
+        // ACK không chứa hồ sơ người nhận. Chỉ nhận ACK cho đích đã biết trong phiên.
+        if (outgoing && contact is null) return false;
+
+        // Giới hạn tính chung mọi hội thoại. Tin đến quá muộn có thể chính là tin cũ nhất.
+        if (_history.Count == ProtocolConstants.ClientMessageCapacity)
+        {
+            var oldest = _history.Min!;
+            if (Conversation.BySequence.Compare(message, oldest) <= 0) return false;
+
+            Guid owner = oldest.SenderId == CurrentUser.UserId ? oldest.ReceiverId : oldest.SenderId;
+            _conversations[owner].RemoveOldest();
+            _messageIds.Remove(oldest.MessageId);
+            _history.Remove(oldest);
+        }
+
+        if (!_conversations.TryGetValue(otherId, out var conversation))
+        {
+            // Tin nhận có thể tới trước USER_LIST. Không tự suy đoán người gửi đang online.
+            var user = contact?.User ?? new UserInfo
+            {
+                UserId = message.SenderId,
+                Uid = message.SenderUid,
+                DisplayName = message.SenderName,
+                AvatarId = message.SenderAvatarId
+            };
+            UpdateContact(user, contact?.IsOnline == true, openChat: true);
+            conversation = _conversations[otherId];
+        }
+
+        conversation.Insert(message);
+        _messageIds.Add(message.MessageId);
+        _history.Add(message);
+        return true;
     }
 
     // UID luôn là chuỗi 6 chữ số. Dùng UID để xếp thứ tự khi tên trùng nhau.

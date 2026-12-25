@@ -16,6 +16,14 @@ public partial class ChatForm : Form
     private readonly SynchronizationContext _uiContext;
     private readonly Dictionary<Guid, ContactItem> _contactItems = new();
     private volatile ClientState _state = new();
+    private const int HistoryPageSize = 50;
+    private readonly RichTextBox _history = new();
+    private readonly Panel _historyNavigation = new();
+    private readonly Button _older = new();
+    private readonly Button _newer = new();
+    private readonly Label _range = new();
+    private readonly Font _historyCaption = new("Segoe UI", 9.5F, FontStyle.Bold);
+    private int? _pageEnd;
     private Guid? _contactId;
     private bool _contactOnline;
     private ConnectionState _connectionState = ConnectionState.Disconnected;
@@ -33,7 +41,7 @@ public partial class ChatForm : Form
         InitializeComponent();
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         BindEmptyState(_contactsPanel, _noContacts);
-        BindEmptyState(_messagesPanel, _emptyConversation);
+        InitializeHistory();
         _uidLink.LinkClicked += CopyUid;
         _uidInput.TextChanged += (_, _) =>
         {
@@ -48,6 +56,8 @@ public partial class ChatForm : Form
         Load += (_, _) => SetConnectionState(_connectionState);
         Disposed += (_, _) =>
         {
+            _state.EndSession();
+            _historyCaption.Dispose();
             _emojiMenu.Dispose();
             _avatars.Dispose();
         };
@@ -57,9 +67,7 @@ public partial class ChatForm : Form
     {
         var session = new ClientState();
         session.StartSession(user);
-        _state = session;
-        _uidInput.Clear();
-        RefreshContacts(null);
+        ReplaceSession(session);
 
         _profileAvatar.Image = _avatars.GetAvatar(user.AvatarId);
         _profileName.Text = user.DisplayName;
@@ -67,15 +75,57 @@ public partial class ChatForm : Form
         _uidLink.Enabled = true;
     }
 
-    /// <summary>Nhận USER_LIST từ dịch vụ mạng hoặc dữ liệu thử.</summary>
-    public void ApplyUserList(UserListPayload snapshot)
+    // Chỉ xóa phiên khi đăng xuất hoặc bắt đầu lần đăng nhập mới.
+    // SetConnectionState(Disconnected) vẫn cho phép xem lại lịch sử.
+    public void EndSession()
     {
-        // Gói đang đợi trên luồng UI không được áp dụng sau khi đổi phiên.
+        ReplaceSession(new ClientState());
+        _profileAvatar.Image = null;
+        _profileName.Text = "Tài khoản";
+        _uidLink.Text = "Chưa có UID";
+        _uidLink.Enabled = false;
+        SetConnectionState(ConnectionState.Disconnected);
+    }
+
+    private void ReplaceSession(ClientState next)
+    {
+        _state.EndSession();
+        _state = next;
+        _uidInput.Clear();
+        _searchResultPanel.Visible = false;
+        _messageInput.Clear();
+        _replyPreview.Visible = false;
+        RefreshContacts(null);
+    }
+
+    public void ApplyUserList(UserListPayload snapshot) => RunInSession(session =>
+    {
+        if (session.ApplyUserList(snapshot)) RefreshContacts(_contactId);
+    });
+
+    /// <summary>Nhận ChatMessage từ CHAT_RECEIVE hoặc ACK, giữ nguyên liên hệ đang chọn.</summary>
+    public void ApplyConfirmedMessage(ChatMessage message) => RunInSession(session =>
+    {
+        int previousCount = ActiveMessages.Count;
+        if (!session.TryAddConfirmedMessage(message)) return;
+
+        if (message.SenderId != session.CurrentUser!.UserId && !_contactItems.ContainsKey(message.SenderId))
+            RefreshContacts(_contactId);
+
+        // Một tin ở hội thoại khác cũng có thể đẩy tin cũ nhất khỏi hội thoại đang mở.
+        if (_contactId == message.SenderId || _contactId == message.ReceiverId
+            || ActiveMessages.Count != previousCount)
+            ShowHistory();
+    });
+
+    private void RunInSession(Action<ClientState> action)
+    {
+        // Một sự kiện chờ trên UI thread có thể thuộc phiên đã kết thúc.
         var session = _state;
         void Apply()
         {
-            if (IsDisposed || Disposing || session != _state) return;
-            if (session.ApplyUserList(snapshot)) RefreshContacts(_contactId);
+            if (!IsDisposed && !Disposing && session == _state)
+                action(session);
         }
 
         if (Environment.CurrentManagedThreadId == _uiThreadId)
@@ -152,7 +202,8 @@ public partial class ChatForm : Form
     {
         var contact = active?.User;
         bool isOnline = active?.IsOnline == true;
-        if (_contactId != contact?.UserId)
+        bool changed = _contactId != contact?.UserId;
+        if (changed)
         {
             _messageInput.Clear();
             _replyPreview.Visible = false;
@@ -168,7 +219,97 @@ public partial class ChatForm : Form
         _emptyConversation.Text = contact is null
             ? "Chọn một liên hệ để bắt đầu trò chuyện."
             : "Chưa có tin nhắn trong cuộc trò chuyện này.";
+        if (changed)
+        {
+            _pageEnd = null;
+            ShowHistory();
+        }
         UpdateComposer();
+    }
+
+    private IReadOnlyList<ChatMessage> ActiveMessages =>
+        _contactId is Guid id && _state.FindConversation(id) is { } conversation
+            ? conversation.Messages : Array.Empty<ChatMessage>();
+
+    private void InitializeHistory()
+    {
+        // Chỉ vẽ một trang để không tạo hàng nghìn control cho lịch sử dài.
+        _history.Name = "conversationHistory";
+        _history.AccessibleName = "Lịch sử trò chuyện";
+        _history.Dock = DockStyle.Fill;
+        _history.ReadOnly = true;
+        _history.DetectUrls = false;
+        _history.BorderStyle = BorderStyle.None;
+        _history.BackColor = _messagesPanel.BackColor;
+        _history.ScrollBars = RichTextBoxScrollBars.Vertical;
+        _history.Visible = false;
+
+        _historyNavigation.Dock = DockStyle.Top;
+        _historyNavigation.Height = LogicalToDeviceUnits(36);
+        _historyNavigation.Visible = false;
+        _range.Dock = DockStyle.Fill;
+        _range.TextAlign = ContentAlignment.MiddleCenter;
+        _range.ForeColor = _contactDetails.ForeColor;
+        _older.Name = "olderMessages";
+        _older.Text = "‹  Tin cũ hơn";
+        _older.Dock = DockStyle.Left;
+        _newer.Name = "newerMessages";
+        _newer.Text = "Tin mới hơn  ›";
+        _newer.Dock = DockStyle.Right;
+        foreach (var button in new[] { _older, _newer })
+        {
+            button.Width = LogicalToDeviceUnits(128);
+            button.FlatStyle = FlatStyle.Flat;
+            button.FlatAppearance.BorderSize = 0;
+            button.ForeColor = Color.FromArgb(64, 70, 180);
+        }
+
+        _older.Click += (_, _) =>
+        {
+            _pageEnd = (_pageEnd ?? ActiveMessages.Count) - HistoryPageSize;
+            ShowHistory();
+        };
+        _newer.Click += (_, _) =>
+        {
+            _pageEnd += HistoryPageSize;
+            ShowHistory();
+        };
+        _historyNavigation.Controls.AddRange([_range, _older, _newer]);
+        _messagesPanel.Controls.AddRange([_history, _historyNavigation]);
+    }
+
+    private void ShowHistory()
+    {
+        var messages = ActiveMessages;
+        if (_pageEnd >= messages.Count || _pageEnd <= 0) _pageEnd = null;
+        int end = _pageEnd ?? messages.Count;
+        int start = Math.Max(0, end - HistoryPageSize);
+
+        _emptyConversation.Visible = messages.Count == 0;
+        _historyNavigation.Visible = messages.Count > HistoryPageSize;
+        _older.Enabled = start > 0;
+        _newer.Enabled = end < messages.Count;
+        _range.Text = messages.Count > 0 ? $"Tin {start + 1}–{end} / {messages.Count}" : "";
+        _history.Clear();
+        _history.ClearUndo();
+        _history.Visible = messages.Count > 0;
+
+        for (int i = start; i < end; i++)
+        {
+            var message = messages[i];
+            bool mine = message.SenderId == _state.CurrentUser!.UserId;
+            string sender = mine ? "Bạn" : message.SenderName;
+            _history.SelectionAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            _history.SelectionFont = _historyCaption;
+            _history.SelectionColor = mine ? Color.FromArgb(64, 70, 180) : Color.FromArgb(14, 114, 75);
+            _history.SelectedText = $"{sender}   ·   {message.SentAt.ToLocalTime():dd/MM HH:mm}\n";
+            _history.SelectionFont = Font;
+            _history.SelectionColor = ForeColor;
+            _history.SelectedText = message.Content + "\n\n";
+        }
+        _history.ClearUndo();
+        _history.SelectionStart = _history.TextLength;
+        _history.ScrollToCaret();
     }
 
     public void SetConnectionState(ConnectionState state)
@@ -198,10 +339,15 @@ public partial class ChatForm : Form
 
     private void HandleSessionClick(object? sender, EventArgs e)
     {
-        if (_connectionState == ConnectionState.Connected)
-            LogoutRequested?.Invoke();
-        else if (_connectionState == ConnectionState.Disconnected)
-            LoginRequested?.Invoke();
+        var request = _connectionState switch
+        {
+            ConnectionState.Connected => LogoutRequested,
+            ConnectionState.Disconnected => LoginRequested,
+            _ => null
+        };
+        if (request is null) return;
+        EndSession();
+        request();
     }
 
     private void UpdateSearchButton()
