@@ -1,6 +1,157 @@
+﻿using System.Net.Sockets;
+using Chat.Client.Configuration;
+using Chat.Client.State;
+using Chat.Shared.Protocol;
+
 namespace Chat.Client.Networking;
 
-// TODO: Implement according to UDM_08 specification and assigned task.
-public class ClientConnectionService
+public sealed class ClientConnectionService : IAsyncDisposable
 {
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly ReceiveDispatcher _dispatcher = new();
+
+    private TcpClient? _client;
+    private NetworkStream? _stream;
+    private CancellationTokenSource? _receiveCts;
+    private Task? _receiveLoopTask;
+    private bool _disposed;
+
+    public ReceiveDispatcher Dispatcher => _dispatcher;
+    public ConnectionState State { get; private set; } = ConnectionState.Disconnected;
+    public bool IsConnected => !_disposed && _client?.Connected == true && _stream is not null;
+
+    public event Action<ConnectionState>? StateChanged;
+    public event Action<Exception>? TransportFaulted;
+    public event Action? Disconnected;
+
+    public async Task ConnectAsync(ClientConfig config, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(config);
+        config.Validate();
+
+        if (IsConnected)
+            return;
+
+        SetState(ConnectionState.Connecting);
+
+        var endpoint = await config.ToIPEndPointAsync(cancellationToken).ConfigureAwait(false);
+        var client = new TcpClient(AddressFamily.InterNetwork)
+        {
+            NoDelay = true
+        };
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(config.ConnectTimeoutMs);
+
+        try
+        {
+            await client.ConnectAsync(endpoint.Address, endpoint.Port, timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            client.Dispose();
+            SetState(ConnectionState.Disconnected);
+            throw;
+        }
+
+        _client = client;
+        _stream = client.GetStream();
+        _receiveCts = new CancellationTokenSource();
+        _receiveLoopTask = Task.Run(() => ReceiveLoopAsync(_stream, _receiveCts.Token), CancellationToken.None);
+    }
+
+    public async Task SendPacketAsync(Packet packet, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(packet);
+
+        NetworkStream stream = _stream ?? throw new InvalidOperationException("Client is not connected.");
+        if (!IsConnected)
+            throw new InvalidOperationException("Client is not connected.");
+
+        await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await FrameCodec.WritePacketAsync(stream, packet, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
+
+    private async Task ReceiveLoopAsync(NetworkStream stream, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                Packet? packet = await FrameCodec.ReadPacketAsync(stream, cancellationToken).ConfigureAwait(false);
+                if (packet is null)
+                {
+                    // EOF sạch từ server
+                    break;
+                }
+
+                _dispatcher.Dispatch(packet);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Dừng chủ động khi ngắt kết nối / Dispose
+        }
+        catch (Exception ex)
+        {
+            TransportFaulted?.Invoke(ex);
+        }
+        finally
+        {
+            CleanupSocket();
+            SetState(ConnectionState.Disconnected);
+            Disconnected?.Invoke();
+        }
+    }
+
+    private void CleanupSocket()
+    {
+        try { _stream?.Dispose(); } catch { }
+        try { _client?.Dispose(); } catch { }
+        _stream = null;
+        _client = null;
+    }
+
+    private void SetState(ConnectionState next)
+    {
+        if (State == next)
+            return;
+
+        State = next;
+        StateChanged?.Invoke(next);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        SetState(ConnectionState.Disconnecting);
+
+        if (_receiveCts is not null)
+        {
+            await _receiveCts.CancelAsync().ConfigureAwait(false);
+            if (_receiveLoopTask is not null)
+            {
+                try { await _receiveLoopTask.ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
+            }
+            _receiveCts.Dispose();
+            _receiveCts = null;
+        }
+
+        CleanupSocket();
+        SetState(ConnectionState.Disconnected);
+        _sendLock.Dispose();
+    }
 }
