@@ -103,7 +103,7 @@ public sealed class ClientConnectionService : IAsyncDisposable
         Guid requestId = Guid.NewGuid();
         var packet = new Packet
         {
-            Version = ProtocolConstants.ProtocolVersion,
+            Version = ProtocolConstants.Version,
             Type = "LOGIN_REQUEST",
             RequestId = requestId,
             Payload = JsonSerializer.SerializeToElement(loginPayload)
@@ -150,7 +150,7 @@ public sealed class ClientConnectionService : IAsyncDisposable
         Guid requestId = Guid.NewGuid();
         var packet = new Packet
         {
-            Version = ProtocolConstants.ProtocolVersion,
+            Version = ProtocolConstants.Version,
             Type = "PROFILE_SETUP_REQUEST",
             RequestId = requestId,
             Payload = JsonSerializer.SerializeToElement(profilePayload)
