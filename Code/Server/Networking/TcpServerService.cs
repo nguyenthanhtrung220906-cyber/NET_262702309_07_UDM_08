@@ -3,6 +3,9 @@ using System.Net;
 using System.Net.Sockets;
 using Chat.Server.Configuration;
 using Chat.Server.State;
+using Chat.Shared.Protocol;
+using Chat.Shared.Protocol.DTOs;
+using Chat.Shared.Serialization;
 
 namespace Chat.Server.Networking;
 
@@ -304,13 +307,14 @@ public sealed class TcpServerService : IAsyncDisposable
         // Server đã đầy
         if (_clients.Count >= _config.MaxConnections)
         {
-            client.Dispose();
-
-            RaiseClientRejected(
-                new ClientRejectedEventArgs(
+            // Gửi SERVER_FULL ở task riêng
+            // để không chặn AcceptLoop
+            _ = Task.Run(
+                () => RejectForCapacityAsync(
+                    client,
                     connectionId,
                     remoteEndPoint,
-                    "Server đã đủ số lượng Client."));
+                    cancellationToken));
 
             return;
         }
@@ -345,6 +349,58 @@ public sealed class TcpServerService : IAsyncDisposable
                 () => RunClientAsync(
                     registration,
                     cancellationToken));
+    }
+
+    // Gửi lỗi SERVER_FULL khi Server đầy
+    private async Task RejectForCapacityAsync(
+        TcpClient client,
+        Guid connectionId,
+        IPEndPoint? remoteEndPoint,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            // Tạo packet ERROR mã SERVER_FULL
+            Packet errorPacket =
+                PacketSerializer.CreatePacket(
+                    MessageType.Error,
+                    new ErrorPayload
+                    {
+                        Code = ErrorCodes.ServerFull,
+                        Message =
+                            "Server đã đủ số lượng Client."
+                    });
+
+            NetworkStream stream = client.GetStream();
+
+            // Best-effort, gửi tối đa 1 giây
+            await FrameCodec.WritePacketAsync(
+                stream,
+                errorPacket,
+                TimeSpan.FromSeconds(1),
+                cancellationToken);
+        }
+        catch
+        {
+            // Client có thể đã ngắt kết nối
+        }
+        finally
+        {
+            try
+            {
+                client.Dispose();
+            }
+            catch
+            {
+                // Bỏ qua
+            }
+
+            RaiseClientRejected(
+                new ClientRejectedEventArgs(
+                    connectionId,
+                    remoteEndPoint,
+                    "Server đã đủ số lượng Client."));
+        }
     }
 
     // Xử lý một Client
