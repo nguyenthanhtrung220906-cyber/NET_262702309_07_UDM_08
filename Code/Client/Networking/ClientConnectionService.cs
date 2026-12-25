@@ -2,6 +2,7 @@
 using Chat.Client.Configuration;
 using Chat.Client.State;
 using Chat.Shared.Protocol;
+using System.Text.Json;
 
 namespace Chat.Client.Networking;
 
@@ -155,3 +156,85 @@ public sealed class ClientConnectionService : IAsyncDisposable
         _sendLock.Dispose();
     }
 }
+
+// Bên trong ClientConnectionService:
+public async Task<Packet> LoginAsync(
+    object loginPayload,
+    TimeSpan? timeout = null,
+    CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(loginPayload);
+        if (!IsConnected)
+            throw new InvalidOperationException("Client is not connected.");
+
+        Guid requestId = Guid.NewGuid();
+        var packet = new Packet
+        {
+            Version = ProtocolConstants.ProtocolVersion, // đối chiếu tên hằng số trong ProtocolConstants.cs
+            Type = "LOGIN_REQUEST",
+            RequestId = requestId,
+            Payload = JsonSerializer.SerializeToElement(loginPayload)
+        };
+
+        SetState(ConnectionState.Authenticating);
+
+        try
+        {
+            Packet response = await SendAndWaitForResponseAsync(
+                requestId,
+                packet,
+                timeout ?? TimeSpan.FromSeconds(5),
+                cancellationToken).ConfigureAwait(false);
+
+            if (string.Equals(response.Type, "LOGIN_OK", StringComparison.OrdinalIgnoreCase))
+            {
+                bool needsProfile = TryGetNeedsProfileSetup(response.Payload);
+                SetState(needsProfile ? ConnectionState.SettingUpProfile : ConnectionState.Connected);
+                return response;
+            }
+
+            SetState(ConnectionState.Disconnected);
+            throw new InvalidOperationException($"Login failed with packet type '{response.Type}'.");
+        }
+        catch
+        {
+            if (State == ConnectionState.Authenticating)
+                SetState(ConnectionState.Disconnected);
+            throw;
+        }
+    }
+
+    public async Task<Packet> SetupProfileAsync(
+        object profilePayload,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(profilePayload);
+        if (!IsConnected)
+            throw new InvalidOperationException("Client is not connected.");
+
+        Guid requestId = Guid.NewGuid();
+        var packet = new Packet
+        {
+            Version = ProtocolConstants.ProtocolVersion,
+            Type = "PROFILE_SETUP_REQUEST",
+            RequestId = requestId,
+            Payload = JsonSerializer.SerializeToElement(profilePayload)
+        };
+
+        SetState(ConnectionState.SettingUpProfile);
+
+        Packet response = await SendAndWaitForResponseAsync(
+            requestId,
+            packet,
+            timeout ?? TimeSpan.FromSeconds(5),
+            cancellationToken).ConfigureAwait(false);
+
+        if (string.Equals(response.Type, "PROFILE_OK", StringComparison.OrdinalIgnoreCase))
+        {
+            SetState(ConnectionState.Connected);
+            return response;
+        }
+
+        throw new InvalidOperationException($"Profile setup failed with packet type '{response.Type}'.");
+    }
