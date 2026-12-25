@@ -99,15 +99,16 @@ public sealed class SessionManager
             return false;
         }
 
-        if (!_sessions.TryGetValue(
-                connectionId,
-                out ClientSession? session))
-        {
-            return false;
-        }
-
+        // Kiểm tra phiên bên trong lock để tránh race với Remove
         lock (_accountLock)
         {
+            if (!_sessions.TryGetValue(
+                    connectionId,
+                    out ClientSession? session))
+            {
+                return false;
+            }
+
             if (session.IsClosed)
             {
                 return false;
