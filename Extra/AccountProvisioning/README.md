@@ -65,4 +65,3 @@ dotnet run --project Code/Server/Chat.Server.csproj -- --provision-test --input 
 CLI cung cấp phương thức:
 
 AccountProvisioningCli.TryHandle(string[] args, out int exitCode)
-
