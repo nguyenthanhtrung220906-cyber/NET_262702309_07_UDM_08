@@ -1,9 +1,10 @@
 ﻿using System.Collections.Concurrent;
 using System.Net.Sockets;
-using System.Text.Json;
 using Chat.Client.Configuration;
 using Chat.Client.State;
 using Chat.Shared.Protocol;
+using Chat.Shared.Protocol.DTOs;
+using Chat.Shared.Serialization;
 
 namespace Chat.Client.Networking;
 
@@ -79,10 +80,25 @@ public sealed class ClientConnectionService : IAsyncDisposable
         if (!IsConnected)
             throw new InvalidOperationException("Client is not connected.");
 
-        await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        bool lockAcquired = await _sendLock
+            .WaitAsync(ProtocolConstants.SendLockTimeout, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!lockAcquired)
+        {
+            throw new TimeoutException(
+                $"Timed out after {ProtocolConstants.SendLockTimeout.TotalSeconds:0.###}s waiting for send lock.");
+        }
+
         try
         {
             await FrameCodec.WritePacketAsync(stream, packet, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            CleanupSocket();
+            SetState(ConnectionState.Disconnected);
+            throw;
         }
         finally
         {
@@ -91,23 +107,21 @@ public sealed class ClientConnectionService : IAsyncDisposable
     }
 
     public async Task<Packet> LoginAsync(
-        object loginPayload,
+        LoginRequest loginRequest,
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        ArgumentNullException.ThrowIfNull(loginPayload);
+        ArgumentNullException.ThrowIfNull(loginRequest);
         if (!IsConnected)
             throw new InvalidOperationException("Client is not connected.");
 
         Guid requestId = Guid.NewGuid();
-        var packet = new Packet
-        {
-            Version = ProtocolConstants.Version,
-            Type = "LOGIN_REQUEST",
-            RequestId = requestId,
-            Payload = JsonSerializer.SerializeToElement(loginPayload)
-        };
+        Packet packet = PacketSerializer.CreatePacket(
+            MessageType.LoginRequest,
+            loginRequest,
+            requestId,
+            ProtocolConstants.Version);
 
         SetState(ConnectionState.Authenticating);
 
@@ -116,13 +130,14 @@ public sealed class ClientConnectionService : IAsyncDisposable
             Packet response = await SendAndWaitForResponseAsync(
                 requestId,
                 packet,
-                timeout ?? TimeSpan.FromSeconds(5),
+                timeout ?? ProtocolConstants.LoginTimeout,
                 cancellationToken).ConfigureAwait(false);
 
-            if (string.Equals(response.Type, "LOGIN_OK", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(response.Type, MessageType.LoginOk, StringComparison.Ordinal))
             {
-                bool needsProfile = TryGetNeedsProfileSetup(response.Payload);
-                SetState(needsProfile ? ConnectionState.SettingUpProfile : ConnectionState.Connected);
+                LoginOkResponse? loginOk = PacketSerializer.DeserializePayload<LoginOkResponse>(response);
+                bool profileRequired = loginOk?.ProfileRequired ?? false;
+                SetState(profileRequired ? ConnectionState.SettingUpProfile : ConnectionState.Connected);
                 return response;
             }
 
@@ -138,33 +153,31 @@ public sealed class ClientConnectionService : IAsyncDisposable
     }
 
     public async Task<Packet> SetupProfileAsync(
-        object profilePayload,
+        ProfileSetupRequest profileRequest,
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        ArgumentNullException.ThrowIfNull(profilePayload);
+        ArgumentNullException.ThrowIfNull(profileRequest);
         if (!IsConnected)
             throw new InvalidOperationException("Client is not connected.");
 
         Guid requestId = Guid.NewGuid();
-        var packet = new Packet
-        {
-            Version = ProtocolConstants.Version,
-            Type = "PROFILE_SETUP_REQUEST",
-            RequestId = requestId,
-            Payload = JsonSerializer.SerializeToElement(profilePayload)
-        };
+        Packet packet = PacketSerializer.CreatePacket(
+            MessageType.ProfileSetupRequest,
+            profileRequest,
+            requestId,
+            ProtocolConstants.Version);
 
         SetState(ConnectionState.SettingUpProfile);
 
         Packet response = await SendAndWaitForResponseAsync(
             requestId,
             packet,
-            timeout ?? TimeSpan.FromSeconds(5),
+            timeout ?? ProtocolConstants.ProfileSetupTimeout,
             cancellationToken).ConfigureAwait(false);
 
-        if (string.Equals(response.Type, "PROFILE_OK", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(response.Type, MessageType.ProfileOk, StringComparison.Ordinal))
         {
             SetState(ConnectionState.Connected);
             return response;
@@ -210,20 +223,6 @@ public sealed class ClientConnectionService : IAsyncDisposable
         {
             tcs.TrySetResult(packet);
         }
-    }
-
-    private static bool TryGetNeedsProfileSetup(JsonElement payload)
-    {
-        if (payload.ValueKind != JsonValueKind.Object)
-            return false;
-
-        foreach (var propName in new[] { "needsProfileSetup", "NeedsProfileSetup", "requiresProfileSetup", "RequiresProfileSetup" })
-        {
-            if (payload.TryGetProperty(propName, out var prop) && prop.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                return prop.GetBoolean();
-        }
-
-        return false;
     }
 
     private void CancelAllPendingAuthRequests()
