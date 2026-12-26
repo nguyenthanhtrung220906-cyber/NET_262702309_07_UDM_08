@@ -7,7 +7,7 @@ namespace Chat.Client.Configuration;
 public sealed class ClientConfig
 {
     public const string DefaultHost = "127.0.0.1";
-    public const int DefaultPort = 9000;
+    public const int DefaultPort = 5000;
     public const int DefaultConnectTimeoutMs = 5000;
 
     public string ServerHost { get; init; } = DefaultHost;
@@ -40,6 +40,10 @@ public sealed class ClientConfig
         if (string.IsNullOrWhiteSpace(ServerHost))
             throw new InvalidOperationException("ServerHost is required.");
 
+        string host = ServerHost.Trim();
+        if (host == "0.0.0.0" || (IPAddress.TryParse(host, out IPAddress? parsedIp) && parsedIp.Equals(IPAddress.Any)))
+            throw new InvalidOperationException("0.0.0.0 cannot be used as a destination ServerHost.");
+
         if (ServerPort is < 1 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(ServerPort), "ServerPort must be between 1 and 65535.");
 
@@ -54,6 +58,9 @@ public sealed class ClientConfig
         string host = ServerHost.Trim();
         if (IPAddress.TryParse(host, out IPAddress? parsedIp))
         {
+            if (parsedIp.Equals(IPAddress.Any))
+                throw new InvalidOperationException("0.0.0.0 cannot be used as a destination ServerHost.");
+
             if (parsedIp.AddressFamily == AddressFamily.InterNetwork)
                 return parsedIp;
 
@@ -61,7 +68,8 @@ public sealed class ClientConfig
         }
 
         IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
-        IPAddress? ipv4 = addresses.FirstOrDefault(ip => ip.AddressFamily == AddressFamily.InterNetwork);
+        IPAddress? ipv4 = addresses.FirstOrDefault(ip =>
+            ip.AddressFamily == AddressFamily.InterNetwork && !ip.Equals(IPAddress.Any));
 
         return ipv4 ?? throw new InvalidOperationException($"No IPv4 address found for host '{host}'.");
     }
