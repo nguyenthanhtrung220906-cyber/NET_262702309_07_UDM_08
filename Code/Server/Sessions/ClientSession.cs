@@ -1,14 +1,30 @@
 using System.Net;
 using System.Net.Sockets;
+using Chat.Shared.Models;
 using Chat.Shared.Protocol;
 
 namespace Chat.Server.Sessions;
 
+// Trạng thái của một phiên
+public enum ClientSessionState
+{
+    Connected,      // Mới kết nối, chưa đăng nhập
+    Authenticated,   // Đã đăng nhập, chưa ready
+    Ready,           // Đã đăng nhập và hoàn tất hồ sơ
+    Closed           // Đã đóng
+}
+
 public sealed class ClientSession : IDisposable
 {
     private readonly object _stateLock = new();
+    private readonly object _deadlineLock = new();
+
     private int _closed;
+    private ClientSessionState _state =
+        ClientSessionState.Connected;
     private Guid? _userId;
+    private UserInfo? _userInfo;
+    private Timer? _deadlineTimer;
 
     public ClientSession(
         Guid connectionId,
@@ -28,26 +44,66 @@ public sealed class ClientSession : IDisposable
         NetworkStream = tcpClient.GetStream();
         RemoteEndPoint =
             TryGetRemoteEndPoint(tcpClient);
+
+        // Bắt đầu đếm thời gian đăng nhập
+        StartDeadline(
+            ProtocolConstants.LoginTimeout,
+            ClientSessionState.Connected);
     }
 
-    // Mã kết nối của phiên
     public Guid ConnectionId { get; }
 
-    // Socket của Client
     public TcpClient TcpClient { get; }
 
-    // Luồng nhận gửi dữ liệu
     public NetworkStream NetworkStream { get; }
 
-    // Địa chỉ Client
     public IPEndPoint? RemoteEndPoint { get; }
 
-    // Khóa gửi packet, mỗi phiên gửi từng frame một
+    // Khóa gửi packet của phiên
     public SemaphoreSlim SendLock { get; } = new(1, 1);
 
     // Phiên đã đóng chưa
     public bool IsClosed =>
         Volatile.Read(ref _closed) != 0;
+
+    // Trạng thái phiên
+    public ClientSessionState State
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _state;
+            }
+        }
+    }
+
+    // Đã xác thực chưa
+    public bool IsAuthenticated
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _state
+                    is ClientSessionState.Authenticated
+                    or ClientSessionState.Ready;
+            }
+        }
+    }
+
+    // Đã ready chưa (đủ điều kiện online)
+    public bool IsReady
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _state
+                    == ClientSessionState.Ready;
+            }
+        }
+    }
 
     // UserId sau khi đăng nhập
     public Guid? UserId
@@ -61,19 +117,19 @@ public sealed class ClientSession : IDisposable
         }
     }
 
-    // Phiên đã xác thực chưa
-    public bool IsAuthenticated
+    // Thông tin công khai của người dùng
+    public UserInfo? UserInfo
     {
         get
         {
             lock (_stateLock)
             {
-                return _userId.HasValue;
+                return _userInfo;
             }
         }
     }
 
-    // Chỉ SessionManager gọi hàm này
+    // Đánh dấu phiên đã xác thực
     internal bool TryMarkAuthenticated(Guid userId)
     {
         if (userId == Guid.Empty)
@@ -83,26 +139,89 @@ public sealed class ClientSession : IDisposable
 
         lock (_stateLock)
         {
-            if (IsClosed || _userId.HasValue)
+            if (_state != ClientSessionState.Connected)
             {
                 return false;
             }
 
+            _state = ClientSessionState.Authenticated;
             _userId = userId;
+            _userInfo = null;
+
+            // Bắt đầu đếm thời gian thiết lập hồ sơ
+            StartDeadline(
+                ProtocolConstants.ProfileSetupTimeout,
+                ClientSessionState.Authenticated);
+
             return true;
         }
     }
 
-    // Xóa trạng thái xác thực khi giải phóng tài khoản
+    // Lưu thông tin công khai của người dùng
+    internal bool TrySetUserInfo(UserInfo userInfo)
+    {
+        ArgumentNullException.ThrowIfNull(userInfo);
+
+        lock (_stateLock)
+        {
+            if (_state != ClientSessionState.Authenticated)
+            {
+                return false;
+            }
+
+            if (_userId != userInfo.UserId)
+            {
+                return false;
+            }
+
+            _userInfo = userInfo;
+            return true;
+        }
+    }
+
+    // Chuyển sang trạng thái Ready
+    internal bool TryMarkReady()
+    {
+        lock (_stateLock)
+        {
+            if (_state != ClientSessionState.Authenticated)
+            {
+                return false;
+            }
+
+            if (_userInfo is null)
+            {
+                return false;
+            }
+
+            _state = ClientSessionState.Ready;
+            StopDeadline();
+
+            return true;
+        }
+    }
+
+    // Xóa trạng thái xác thực
     internal void ClearAuthentication()
     {
         lock (_stateLock)
         {
+            if (_state == ClientSessionState.Closed)
+            {
+                return;
+            }
+
+            _state = ClientSessionState.Connected;
             _userId = null;
+            _userInfo = null;
+
+            StartDeadline(
+                ProtocolConstants.LoginTimeout,
+                ClientSessionState.Connected);
         }
     }
 
-    // Gửi packet an toàn đến Client
+    // Gửi packet an toàn
     public async Task SendPacketAsync(
         Packet packet,
         CancellationToken cancellationToken = default)
@@ -158,10 +277,71 @@ public sealed class ClientSession : IDisposable
     // Đóng phiên
     public void Close()
     {
-        if (Interlocked.Exchange(ref _closed, 1) != 0)
+        lock (_stateLock)
         {
-            return;
+            if (_state == ClientSessionState.Closed)
+            {
+                return;
+            }
+
+            _state = ClientSessionState.Closed;
+            Volatile.Write(ref _closed, 1);
         }
+
+        DisposeResources();
+    }
+
+    public void Dispose()
+    {
+        Close();
+    }
+
+    // Hết thời hạn phiên
+    private void OnDeadline(
+        ClientSessionState expectedState)
+    {
+        lock (_stateLock)
+        {
+            if (_state != expectedState)
+            {
+                return;
+            }
+
+            _state = ClientSessionState.Closed;
+            Volatile.Write(ref _closed, 1);
+        }
+
+        DisposeResources();
+    }
+
+    private void StartDeadline(
+        TimeSpan timeout,
+        ClientSessionState expectedState)
+    {
+        lock (_deadlineLock)
+        {
+            _deadlineTimer?.Dispose();
+
+            _deadlineTimer = new Timer(
+                _ => OnDeadline(expectedState),
+                null,
+                timeout,
+                Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void StopDeadline()
+    {
+        lock (_deadlineLock)
+        {
+            _deadlineTimer?.Dispose();
+            _deadlineTimer = null;
+        }
+    }
+
+    private void DisposeResources()
+    {
+        StopDeadline();
 
         try
         {
@@ -180,11 +360,6 @@ public sealed class ClientSession : IDisposable
         {
             // Bỏ qua
         }
-    }
-
-    public void Dispose()
-    {
-        Close();
     }
 
     private static IPEndPoint?
