@@ -92,7 +92,8 @@ public sealed class MessageDispatcher
                 packet.RequestId,
                 cancellationToken);
 
-            return true;
+            // Version không hỗ trợ thì đóng kết nối
+            return false;
         }
 
         // Client chủ động ngắt kết nối

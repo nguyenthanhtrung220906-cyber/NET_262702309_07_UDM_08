@@ -514,9 +514,12 @@ public sealed class TcpServerService : IAsyncDisposable
             }
             catch (NotSupportedException exception)
             {
-                string code =
+                bool unsupportedVersion =
                     exception.Message
-                        == ErrorCodes.UnsupportedVersion
+                        == ErrorCodes.UnsupportedVersion;
+
+                string code =
+                    unsupportedVersion
                         ? ErrorCodes.UnsupportedVersion
                         : ErrorCodes.UnsupportedType;
 
@@ -526,6 +529,12 @@ public sealed class TcpServerService : IAsyncDisposable
                     "Packet không được hỗ trợ.",
                     TryGetRequestId(payload),
                     cancellationToken);
+
+                // Version không hỗ trợ thì đóng kết nối
+                if (unsupportedVersion)
+                {
+                    break;
+                }
 
                 continue;
             }

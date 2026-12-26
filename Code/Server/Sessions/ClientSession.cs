@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using Chat.Shared.Models;
 using Chat.Shared.Protocol;
+using Timer = System.Threading.Timer;
 
 namespace Chat.Server.Sessions;
 
@@ -92,7 +93,7 @@ public sealed class ClientSession : IDisposable
         }
     }
 
-    // Đã ready chưa (đủ điều kiện online)
+    // Đã ready chưa
     public bool IsReady
     {
         get
