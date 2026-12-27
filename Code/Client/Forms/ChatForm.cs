@@ -17,12 +17,13 @@ public partial class ChatForm : Form
     private readonly Dictionary<Guid, ContactItem> _contactItems = new();
     private volatile ClientState _state = new();
     private const int HistoryPageSize = 50;
-    private readonly RichTextBox _history = new();
+    private readonly System.Windows.Forms.Timer _pendingTimer = new() { Interval = 250 };
+    private TextMessageSession? _messages;
+    private int _shownConfirmedCount;
     private readonly Panel _historyNavigation = new();
     private readonly Button _older = new();
     private readonly Button _newer = new();
     private readonly Label _range = new();
-    private readonly Font _historyCaption = new("Segoe UI", 9.5F, FontStyle.Bold);
     private int? _pageEnd;
     private Guid? _contactId;
     private bool _contactOnline;
@@ -42,6 +43,7 @@ public partial class ChatForm : Form
         _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         BindEmptyState(_contactsPanel, _noContacts);
         InitializeHistory();
+        _pendingTimer.Tick += (_, _) => _messages?.CheckTimeouts(DateTimeOffset.UtcNow);
         _uidLink.LinkClicked += CopyUid;
         _uidInput.TextChanged += (_, _) =>
         {
@@ -57,7 +59,8 @@ public partial class ChatForm : Form
         Disposed += (_, _) =>
         {
             _state.EndSession();
-            _historyCaption.Dispose();
+            _pendingTimer.Dispose();
+            _messages?.Dispose();
             _emojiMenu.Dispose();
             _avatars.Dispose();
         };
@@ -89,6 +92,9 @@ public partial class ChatForm : Form
 
     private void ReplaceSession(ClientState next)
     {
+        _pendingTimer.Stop();
+        _messages?.Dispose();
+        _messages = null;
         _state.EndSession();
         _state = next;
         _uidInput.Clear();
@@ -96,6 +102,24 @@ public partial class ChatForm : Form
         _messageInput.Clear();
         _replyPreview.Visible = false;
         RefreshContacts(null);
+    }
+
+    /// <summary>Gọi sau SetCurrentUser, một lần cho mỗi phiên đăng nhập.</summary>
+    public void BindMessageService(IChatMessageService service)
+    {
+        ArgumentNullException.ThrowIfNull(service);
+        if (_state.CurrentUser is null || _messages is not null)
+            throw new InvalidOperationException("Cần một phiên mới trước khi gắn dịch vụ tin nhắn.");
+
+        _messages = new TextMessageSession(_state, service, _uiContext);
+        _messages.Changed += otherId =>
+        {
+            if (!_contactItems.ContainsKey(otherId)) RefreshContacts(_contactId);
+            if (_contactId == otherId || ActiveMessages.Count != _shownConfirmedCount) ShowHistory();
+        };
+        _messages.ConnectionLost += () => SetConnectionState(ConnectionState.Disconnected);
+        _pendingTimer.Start();
+        UpdateComposer();
     }
 
     public void ApplyUserList(UserListPayload snapshot) => RunInSession(session =>
@@ -233,17 +257,7 @@ public partial class ChatForm : Form
 
     private void InitializeHistory()
     {
-        // Chỉ vẽ một trang để không tạo hàng nghìn control cho lịch sử dài.
-        _history.Name = "conversationHistory";
-        _history.AccessibleName = "Lịch sử trò chuyện";
-        _history.Dock = DockStyle.Fill;
-        _history.ReadOnly = true;
-        _history.DetectUrls = false;
-        _history.BorderStyle = BorderStyle.None;
-        _history.BackColor = _messagesPanel.BackColor;
-        _history.ScrollBars = RichTextBoxScrollBars.Vertical;
-        _history.Visible = false;
-
+        _history.ClientSizeChanged += (_, _) => ResizeRows();
         _historyNavigation.Dock = DockStyle.Top;
         _historyNavigation.Height = LogicalToDeviceUnits(36);
         _historyNavigation.Visible = false;
@@ -266,7 +280,7 @@ public partial class ChatForm : Form
 
         _older.Click += (_, _) =>
         {
-            _pageEnd = (_pageEnd ?? ActiveMessages.Count) - HistoryPageSize;
+            _pageEnd = (_pageEnd ?? HistoryCount) - HistoryPageSize;
             ShowHistory();
         };
         _newer.Click += (_, _) =>
@@ -275,46 +289,77 @@ public partial class ChatForm : Form
             ShowHistory();
         };
         _historyNavigation.Controls.AddRange([_range, _older, _newer]);
-        _messagesPanel.Controls.AddRange([_history, _historyNavigation]);
+        _messagesPanel.Controls.Add(_historyNavigation);
+    }
+
+    private int HistoryCount => Math.Min(ProtocolConstants.ClientMessageCapacity, ActiveMessages.Count
+        + (_messages?.Outbox.Count(m => m.ReceiverId == _contactId) ?? 0));
+
+    private int RowWidth => Math.Max(LogicalToDeviceUnits(160),
+        _history.ClientSize.Width - (_history.VerticalScroll.Visible ? 0 : SystemInformation.VerticalScrollBarWidth));
+
+    private void ResizeRows()
+    {
+        _history.SuspendLayout();
+        int width = RowWidth;
+        foreach (Control row in _history.Controls) row.Width = width;
+        _history.ResumeLayout();
     }
 
     private void ShowHistory()
     {
         var messages = ActiveMessages;
-        if (_pageEnd >= messages.Count || _pageEnd <= 0) _pageEnd = null;
-        int end = _pageEnd ?? messages.Count;
+        _shownConfirmedCount = messages.Count;
+        var outgoing = _messages?.Outbox.Where(m => m.ReceiverId == _contactId).ToArray() ?? [];
+        int skip = Math.Max(0, messages.Count + outgoing.Length - ProtocolConstants.ClientMessageCapacity);
+        int available = messages.Count - skip;
+        int total = available + outgoing.Length;
+        if (_pageEnd >= total || _pageEnd <= 0) _pageEnd = null;
+        int end = _pageEnd ?? total;
         int start = Math.Max(0, end - HistoryPageSize);
-
-        _emptyConversation.Visible = messages.Count == 0;
-        _historyNavigation.Visible = messages.Count > HistoryPageSize;
+        _emptyConversation.Visible = total == 0;
+        _historyNavigation.Visible = total > HistoryPageSize;
         _older.Enabled = start > 0;
-        _newer.Enabled = end < messages.Count;
-        _range.Text = messages.Count > 0 ? $"Tin {start + 1}–{end} / {messages.Count}" : "";
-        _history.Clear();
-        _history.ClearUndo();
-        _history.Visible = messages.Count > 0;
+        _newer.Enabled = end < total;
+        _range.Text = total > 0 ? $"Tin {start + 1}–{end} / {total}" : "";
+        _history.Visible = total > 0;
 
-        for (int i = start; i < end; i++)
+        // Dùng lại tối đa 50 hàng. Tin đang chờ không có Sequence giả trong lịch sử.
+        var rows = _history.Controls;
+        _history.SuspendLayout();
+        try
         {
-            var message = messages[i];
-            bool mine = message.SenderId == _state.CurrentUser!.UserId;
-            string sender = mine ? "Bạn" : message.SenderName;
-            _history.SelectionAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left;
-            _history.SelectionFont = _historyCaption;
-            _history.SelectionColor = mine ? Color.FromArgb(64, 70, 180) : Color.FromArgb(14, 114, 75);
-            _history.SelectedText = $"{sender}   ·   {message.SentAt.ToLocalTime():dd/MM HH:mm}\n";
-            _history.SelectionFont = Font;
-            _history.SelectionColor = ForeColor;
-            _history.SelectedText = message.Content + "\n\n";
+            while (rows.Count > end - start) rows[rows.Count - 1].Dispose();
+            for (int i = start; i < end; i++)
+            {
+                int slot = i - start;
+                if (slot == rows.Count) rows.Add(new MessageBubble());
+                var row = (MessageBubble)rows[slot];
+                row.Width = RowWidth;
+                var user = _state.CurrentUser!;
+                if (i < available)
+                {
+                    var message = messages[i + skip];
+                    row.Bind(message, user.UserId, _avatars.GetAvatar(message.SenderAvatarId));
+                }
+                else
+                {
+                    row.BindOutgoing(outgoing[i - available], _avatars.GetAvatar(user.AvatarId));
+                }
+            }
         }
-        _history.ClearUndo();
-        _history.SelectionStart = _history.TextLength;
-        _history.ScrollToCaret();
+        finally { _history.ResumeLayout(true); }
+        if (rows.Count > 0) _history.ScrollControlIntoView(rows[rows.Count - 1]);
     }
 
     public void SetConnectionState(ConnectionState state)
     {
         _connectionState = state;
+        if (state == ConnectionState.Disconnected && _messages is not null)
+        {
+            _messages.MarkDisconnected();
+            ShowHistory();
+        }
         bool connected = state == ConnectionState.Connected;
         _connectionStatus.Text = state switch
         {
@@ -364,7 +409,7 @@ public partial class ChatForm : Form
         bool connected = _connectionState == ConnectionState.Connected;
         bool canWrite = connected && _contactId.HasValue && _contactOnline;
         bool tooLong = text.Length > ProtocolConstants.MaxMessageLength;
-        bool invalidControl = text.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t'));
+        string? error = TextMessageSession.ValidationError(text);
 
         _messageInput.Enabled = canWrite;
         _emojiButton.Enabled = canWrite;
@@ -375,20 +420,47 @@ public partial class ChatForm : Form
         _composerHint.Text = !connected ? _connectionStatus.Text
             : !_contactId.HasValue ? "Chưa chọn người nhận"
             : !_contactOnline ? "Người dùng đang ngoại tuyến"
-            : tooLong ? $"Tin nhắn vượt quá {ProtocolConstants.MaxMessageLength} ký tự."
-            : invalidControl ? "Tin nhắn có ký tự điều khiển không hợp lệ."
-            : "";
+            : text.Length == 0 ? "Enter để gửi   ·   Shift + Enter để xuống dòng"
+            : error ?? "";
 
-        _sendButton.Enabled = canWrite && SendRequested is not null
-            && !tooLong && !invalidControl && !string.IsNullOrWhiteSpace(text);
+        _sendButton.Enabled = canWrite && (_messages is not null || SendRequested is not null)
+            && error is null;
         _sendButton.BackColor = _sendButton.Enabled ? Color.FromArgb(64, 70, 180) : _emojiButton.BackColor;
         _sendButton.ForeColor = _sendButton.Enabled ? Color.White : _emojiButton.ForeColor;
     }
 
+    private void MessageInputKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.KeyCode != Keys.Enter) return;
+        if (e.Modifiers == Keys.Shift)
+        {
+            e.SuppressKeyPress = true;
+            _messageInput.SelectedText = Environment.NewLine;
+            _messageInput.ScrollToCaret();
+            return;
+        }
+        if (e.Modifiers != Keys.None) return;
+        e.SuppressKeyPress = true;
+        if (_sendButton.Enabled) SendMessage(sender, EventArgs.Empty);
+    }
+
     private void SendMessage(object? sender, EventArgs e)
     {
-        if (_sendButton.Enabled && _contactId is Guid recipientId)
-            SendRequested?.Invoke(recipientId, _messageInput.Text);
+        if (!_sendButton.Enabled || _contactId is not Guid id) return;
+        if (_messages is null)
+        {
+            SendRequested?.Invoke(id, _messageInput.Text);
+            return;
+        }
+
+        _pageEnd = null;
+        if (!_messages.TrySend(id, _messageInput.Text))
+        {
+            _composerHint.Text = "Chưa thể gửi. Vui lòng kiểm tra liên hệ hoặc chờ phản hồi.";
+            return;
+        }
+        _messageInput.Clear();
+        _messageInput.Focus();
     }
 
     private void ShowEmojiPicker(object? sender, EventArgs e)
@@ -448,5 +520,185 @@ public partial class ChatForm : Form
             MessageBox.Show(this, "Chưa thể sao chép UID. Vui lòng thử lại.",
                 "Sao chép UID", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
+    }
+}
+
+/// <summary>Điểm nối với dịch vụ của TV3. Mỗi yêu cầu dùng đúng một RequestId.</summary>
+public interface IChatMessageService
+{
+    Task SendTextAsync(Guid requestId, ChatSendRequest request, CancellationToken cancellationToken);
+    event Action<ChatMessage>? MessageReceived;
+    event Action<Guid, ChatMessage>? MessageConfirmed;
+    event Action<Guid, ErrorPayload>? MessageFailed;
+    event Action<Guid, MessageStatus>? StatusChanged;
+    event Action? Disconnected;
+}
+
+/// <summary>Trạng thái gửi cục bộ. Chỉ ACK mới được chuyển thành ChatMessage trong ClientState.</summary>
+public sealed class TextMessageSession : IDisposable
+{
+    private readonly ClientState _state;
+    private readonly IChatMessageService _service;
+    private readonly SynchronizationContext? _ui;
+    private readonly CancellationTokenSource _stop = new();
+    private readonly List<OutgoingText> _outbox = new();
+    private bool _disposed;
+
+    public event Action<Guid>? Changed;
+    public event Action? ConnectionLost;
+    public IReadOnlyList<OutgoingText> Outbox { get; }
+
+    public TextMessageSession(ClientState state, IChatMessageService service, SynchronizationContext? ui)
+    {
+        _state = state;
+        _service = service;
+        _ui = ui;
+        Outbox = _outbox.AsReadOnly();
+        service.MessageReceived += Receive;
+        service.MessageConfirmed += Confirm;
+        service.MessageFailed += Fail;
+        service.StatusChanged += SetStatus;
+        service.Disconnected += Disconnect;
+    }
+
+    public static string? ValidationError(string text)
+    {
+        if (text.Length > ProtocolConstants.MaxMessageLength)
+            return $"Tin nhắn vượt quá {ProtocolConstants.MaxMessageLength} ký tự.";
+        if (text.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t')))
+            return "Tin nhắn có ký tự điều khiển không hợp lệ.";
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (!char.IsSurrogate(text[i])) continue;
+            if (!char.IsSurrogatePair(text, i)) return "Tin nhắn có ký tự Unicode không hợp lệ.";
+            i++;
+        }
+        if (string.IsNullOrWhiteSpace(text)) return "Hãy nhập nội dung tin nhắn.";
+        return null;
+    }
+
+    public bool TrySend(Guid receiverId, string content)
+    {
+        if (_disposed || _state.CurrentUser is null || ValidationError(content) != null
+            || _state.FindConversation(receiverId)?.IsOnline != true) return false;
+
+        // Không bỏ yêu cầu đang chờ để nhường chỗ cho yêu cầu mới.
+        if (_outbox.Count == ProtocolConstants.ClientMessageCapacity)
+        {
+            int first = _outbox.FindIndex(item => item.Status != MessageStatus.Sending);
+            if (first < 0) return false;
+            _outbox.RemoveAt(first);
+        }
+
+        var item = new OutgoingText(Guid.NewGuid(), receiverId, content,
+            DateTimeOffset.UtcNow, MessageStatus.Sending);
+        _outbox.Add(item);
+        Changed?.Invoke(receiverId);
+        _ = WriteAsync(item, _stop.Token);
+        return true;
+    }
+
+    private async Task WriteAsync(OutgoingText item, CancellationToken token)
+    {
+        try
+        {
+            var request = new ChatSendRequest { ReceiverId = item.ReceiverId, Content = item.Content };
+            await _service.SendTextAsync(item.RequestId, request, token).ConfigureAwait(false);
+            // Ghi xong chưa có nghĩa là Server đã ACK.
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            // Chỉ lỗi xác định trước khi ghi mới được coi là Failed.
+            SetStatus(item.RequestId, error is ArgumentException or System.Text.Json.JsonException
+                ? MessageStatus.Failed : MessageStatus.Unknown);
+        }
+    }
+
+    // Dùng chung mốc timeout với giao thức. Giữ lại RequestId để nhận ACK đến muộn.
+    public void CheckTimeouts(DateTimeOffset now)
+    {
+        HashSet<Guid>? changed = null;
+        for (int i = 0; i < _outbox.Count; i++)
+        {
+            var item = _outbox[i];
+            if (item.Status != MessageStatus.Sending
+                || now - item.CreatedAt < ProtocolConstants.RequestResponseTimeout) continue;
+            _outbox[i] = item with { Status = MessageStatus.Unknown };
+            (changed ??= new()).Add(item.ReceiverId);
+        }
+        if (changed != null)
+            foreach (var id in changed) Changed?.Invoke(id);
+    }
+
+    public void MarkDisconnected()
+    {
+        for (int i = 0; i < _outbox.Count; i++)
+            if (_outbox[i].Status == MessageStatus.Sending)
+                _outbox[i] = _outbox[i] with { Status = MessageStatus.Unknown };
+    }
+
+    private void Disconnect() => Dispatch(() =>
+    {
+        MarkDisconnected();
+        ConnectionLost?.Invoke();
+    });
+
+    private void Receive(ChatMessage message) => Dispatch(() =>
+    {
+        if (_state.CurrentUser?.UserId == message.ReceiverId && _state.TryAddConfirmedMessage(message))
+            Changed?.Invoke(message.SenderId);
+    });
+
+    private void Confirm(Guid requestId, ChatMessage message) => Dispatch(() =>
+    {
+        int index = _outbox.FindIndex(m => m.RequestId == requestId);
+        if (index < 0) return;
+        var item = _outbox[index];
+        if (item.Status == MessageStatus.Failed || message.SenderId != _state.CurrentUser?.UserId
+            || message.ReceiverId != item.ReceiverId || message.Content != item.Content
+            || message.Kind != MessageKind.Text || message.MessageId == Guid.Empty || message.Sequence < 0)
+            return;
+
+        _outbox.RemoveAt(index);
+        _state.TryAddConfirmedMessage(message);
+        Changed?.Invoke(item.ReceiverId);
+    });
+
+    private void Fail(Guid id, ErrorPayload error) => Dispatch(() =>
+        Update(id, error.Code == ErrorCodes.DeliveryUncertain ? MessageStatus.Unknown : MessageStatus.Failed,
+            error.Code));
+
+    private void SetStatus(Guid id, MessageStatus status) => Dispatch(() => Update(id, status));
+
+    private void Update(Guid id, MessageStatus status, string? code = null)
+    {
+        // Bỏ qua Sent rời rạc. Phải có ACK chứa tin chuẩn mới thay bong bóng tạm.
+        if (status is not (MessageStatus.Unknown or MessageStatus.Failed)) return;
+        int index = _outbox.FindIndex(m => m.RequestId == id);
+        if (index < 0 || _outbox[index].Status == MessageStatus.Failed) return;
+        _outbox[index] = _outbox[index] with { Status = status, ErrorCode = code };
+        Changed?.Invoke(_outbox[index].ReceiverId);
+    }
+
+    private void Dispatch(Action action)
+    {
+        void Apply() { if (!_disposed) action(); }
+        if (_ui is null || _ui == SynchronizationContext.Current) Apply();
+        else _ui.Post(_ => Apply(), null);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _service.MessageReceived -= Receive;
+        _service.MessageConfirmed -= Confirm;
+        _service.MessageFailed -= Fail;
+        _service.StatusChanged -= SetStatus;
+        _service.Disconnected -= Disconnect;
+        _stop.Cancel();
+        _stop.Dispose();
+        _outbox.Clear();
     }
 }
