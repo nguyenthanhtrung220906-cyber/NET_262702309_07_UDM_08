@@ -120,8 +120,7 @@ public sealed class ClientConnectionService : IAsyncDisposable
         Packet packet = PacketSerializer.CreatePacket(
             MessageType.LoginRequest,
             loginRequest,
-            requestId,
-            ProtocolConstants.Version);
+            requestId);
 
         SetState(ConnectionState.Authenticating);
 
@@ -166,8 +165,7 @@ public sealed class ClientConnectionService : IAsyncDisposable
         Packet packet = PacketSerializer.CreatePacket(
             MessageType.ProfileSetupRequest,
             profileRequest,
-            requestId,
-            ProtocolConstants.Version);
+            requestId);
 
         SetState(ConnectionState.SettingUpProfile);
 
