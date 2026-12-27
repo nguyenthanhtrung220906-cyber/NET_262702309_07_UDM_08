@@ -70,10 +70,25 @@ public sealed class ClientConnectionService : IAsyncDisposable
         if (!IsConnected)
             throw new InvalidOperationException("Client is not connected.");
 
-        await _sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        bool lockAcquired = await _sendLock
+            .WaitAsync(ProtocolConstants.SendLockTimeout, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!lockAcquired)
+        {
+            throw new TimeoutException(
+                $"Timed out after {ProtocolConstants.SendLockTimeout.TotalSeconds:0.###}s waiting for send lock.");
+        }
+
         try
         {
             await FrameCodec.WritePacketAsync(stream, packet, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            CleanupSocket();
+            SetState(ConnectionState.Disconnected);
+            throw;
         }
         finally
         {
