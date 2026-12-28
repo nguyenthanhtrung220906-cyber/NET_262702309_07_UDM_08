@@ -1,7 +1,10 @@
-﻿using System.Net.Sockets;
+using System.Collections.Concurrent;
+using System.Net.Sockets;
 using Chat.Client.Configuration;
 using Chat.Client.State;
 using Chat.Shared.Protocol;
+using Chat.Shared.Protocol.DTOs;
+using Chat.Shared.Serialization;
 
 namespace Chat.Client.Networking;
 
@@ -9,12 +12,19 @@ public sealed class ClientConnectionService : IAsyncDisposable
 {
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly ReceiveDispatcher _dispatcher = new();
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource<Packet>> _pendingAuthRequests = new();
 
     private TcpClient? _client;
     private NetworkStream? _stream;
     private CancellationTokenSource? _receiveCts;
     private Task? _receiveLoopTask;
     private bool _disposed;
+
+    public ClientConnectionService()
+    {
+        _dispatcher.AuthPacketReceived += OnAuthResponseReceived;
+        _dispatcher.ErrorReceived += OnAuthResponseReceived;
+    }
 
     public ReceiveDispatcher Dispatcher => _dispatcher;
     public ConnectionState State { get; private set; } = ConnectionState.Disconnected;
@@ -96,6 +106,132 @@ public sealed class ClientConnectionService : IAsyncDisposable
         }
     }
 
+    public async Task<Packet> LoginAsync(
+        LoginRequest loginRequest,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(loginRequest);
+        if (!IsConnected)
+            throw new InvalidOperationException("Client is not connected.");
+
+        Guid requestId = Guid.NewGuid();
+        Packet packet = PacketSerializer.CreatePacket(
+            MessageType.LoginRequest,
+            loginRequest,
+            requestId);
+
+        SetState(ConnectionState.Authenticating);
+
+        try
+        {
+            Packet response = await SendAndWaitForResponseAsync(
+                requestId,
+                packet,
+                timeout ?? ProtocolConstants.LoginTimeout,
+                cancellationToken).ConfigureAwait(false);
+
+            if (string.Equals(response.Type, MessageType.LoginOk, StringComparison.Ordinal))
+            {
+                LoginOkResponse? loginOk = PacketSerializer.DeserializePayload<LoginOkResponse>(response);
+                bool profileRequired = loginOk?.ProfileRequired ?? false;
+                SetState(profileRequired ? ConnectionState.SettingUpProfile : ConnectionState.Connected);
+                return response;
+            }
+
+            SetState(ConnectionState.Disconnected);
+            throw new InvalidOperationException($"Login failed with packet type '{response.Type}'.");
+        }
+        catch
+        {
+            if (State == ConnectionState.Authenticating)
+                SetState(ConnectionState.Disconnected);
+            throw;
+        }
+    }
+
+    public async Task<Packet> SetupProfileAsync(
+        ProfileSetupRequest profileRequest,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(profileRequest);
+        if (!IsConnected)
+            throw new InvalidOperationException("Client is not connected.");
+
+        Guid requestId = Guid.NewGuid();
+        Packet packet = PacketSerializer.CreatePacket(
+            MessageType.ProfileSetupRequest,
+            profileRequest,
+            requestId);
+
+        SetState(ConnectionState.SettingUpProfile);
+
+        Packet response = await SendAndWaitForResponseAsync(
+            requestId,
+            packet,
+            timeout ?? ProtocolConstants.ProfileSetupTimeout,
+            cancellationToken).ConfigureAwait(false);
+
+        if (string.Equals(response.Type, MessageType.ProfileOk, StringComparison.Ordinal))
+        {
+            SetState(ConnectionState.Connected);
+            return response;
+        }
+
+        throw new InvalidOperationException($"Profile setup failed with packet type '{response.Type}'.");
+    }
+
+    private async Task<Packet> SendAndWaitForResponseAsync(
+        Guid requestId,
+        Packet packet,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        var tcs = new TaskCompletionSource<Packet>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingAuthRequests[requestId] = tcs;
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
+
+        await using var registration = timeoutCts.Token.Register(() =>
+            tcs.TrySetCanceled(timeoutCts.Token));
+
+        try
+        {
+            await SendPacketAsync(packet, timeoutCts.Token).ConfigureAwait(false);
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex)
+            when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Authentication request timed out after {timeout.TotalSeconds:0.#}s.", ex);
+        }
+        finally
+        {
+            _pendingAuthRequests.TryRemove(requestId, out _);
+        }
+    }
+
+    private void OnAuthResponseReceived(Packet packet)
+    {
+        if (packet.RequestId is Guid reqId && _pendingAuthRequests.TryRemove(reqId, out var tcs))
+        {
+            tcs.TrySetResult(packet);
+        }
+    }
+
+    private void CancelAllPendingAuthRequests()
+    {
+        foreach (var key in _pendingAuthRequests.Keys.ToArray())
+        {
+            if (_pendingAuthRequests.TryRemove(key, out var tcs))
+                tcs.TrySetCanceled();
+        }
+    }
+
     private async Task ReceiveLoopAsync(NetworkStream stream, CancellationToken cancellationToken)
     {
         try
@@ -122,6 +258,7 @@ public sealed class ClientConnectionService : IAsyncDisposable
         }
         finally
         {
+            CancelAllPendingAuthRequests();
             CleanupSocket();
             SetState(ConnectionState.Disconnected);
             Disconnected?.Invoke();
@@ -152,6 +289,7 @@ public sealed class ClientConnectionService : IAsyncDisposable
 
         _disposed = true;
         SetState(ConnectionState.Disconnecting);
+        CancelAllPendingAuthRequests();
 
         if (_receiveCts is not null)
         {
@@ -166,6 +304,8 @@ public sealed class ClientConnectionService : IAsyncDisposable
         }
 
         CleanupSocket();
+        _dispatcher.AuthPacketReceived -= OnAuthResponseReceived;
+        _dispatcher.ErrorReceived -= OnAuthResponseReceived;
         SetState(ConnectionState.Disconnected);
         _sendLock.Dispose();
     }
