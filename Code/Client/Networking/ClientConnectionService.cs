@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Net.Sockets;
 using Chat.Client.Configuration;
 using Chat.Client.State;
@@ -241,6 +241,7 @@ public sealed class ClientConnectionService : IAsyncDisposable
                 Packet? packet = await FrameCodec.ReadPacketAsync(stream, cancellationToken).ConfigureAwait(false);
                 if (packet is null)
                 {
+                    // EOF sạch từ server
                     break;
                 }
 

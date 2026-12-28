@@ -23,6 +23,7 @@ partial class ChatForm
     private Label _contactName = null!;
     private Label _contactDetails = null!;
     private Panel _messagesPanel = null!;
+    private FlowLayoutPanel _history = null!;
     private Label _emptyConversation = null!;
     private TableLayoutPanel _sessionLayout = null!;
     private Label _connectionStatus = null!;
@@ -56,6 +57,7 @@ partial class ChatForm
         _contactName = new Label();
         _contactDetails = new Label();
         _messagesPanel = new Panel();
+        _history = new FlowLayoutPanel();
         _emptyConversation = new Label();
         _sessionLayout = new TableLayoutPanel();
         _connectionStatus = new Label();
@@ -327,11 +329,22 @@ partial class ChatForm
         _messagesPanel.Dock = DockStyle.Fill;
         _messagesPanel.Margin = new Padding(0);
         _messagesPanel.AccessibleName = "Nội dung cuộc trò chuyện";
-        _messagesPanel.AutoScroll = true;
+        _messagesPanel.AutoScroll = false;
         _messagesPanel.Padding = new Padding(20, 12, 20, 12);
         _messagesPanel.Name = "_messagesPanel";
         _messagesPanel.TabIndex = 1;
         _messagesPanel.Controls.Add(_emptyConversation);
+        _messagesPanel.Controls.Add(_history);
+
+        // Một hàng mỗi tin nhắn. Hàng tự đo lại chiều cao khi cửa sổ đổi kích thước.
+        _history.Name = "conversationHistory";
+        _history.AccessibleName = "Lịch sử trò chuyện";
+        _history.Dock = DockStyle.Fill;
+        _history.FlowDirection = FlowDirection.TopDown;
+        _history.WrapContents = false;
+        _history.AutoScroll = true;
+        _history.Visible = false;
+        _history.TabIndex = 1;
 
         // _emptyConversation
         _emptyConversation.Dock = DockStyle.Fill;
@@ -420,11 +433,14 @@ partial class ChatForm
         _messageInput.Margin = new Padding(0, 0, 12, 0);
         _messageInput.AccessibleName = "Nội dung tin nhắn";
         _messageInput.AcceptsReturn = true;
+        _messageInput.WordWrap = true;
+        _messageInput.AccessibleDescription = "Enter để gửi, Shift + Enter để xuống dòng";
+        _messageInput.KeyDown += MessageInputKeyDown;
         _messageInput.BorderStyle = BorderStyle.FixedSingle;
         _messageInput.Enabled = false;
         _messageInput.Font = new Font("Segoe UI", 11F);
         _messageInput.Multiline = true;
-        _messageInput.PlaceholderText = "Nhập tin nhắn…";
+        _messageInput.PlaceholderText = "Nhập tin nhắn…  (Shift + Enter để xuống dòng)";
         _messageInput.ScrollBars = ScrollBars.Vertical;
         _messageInput.Name = "_messageInput";
         _messageInput.TabIndex = 0;

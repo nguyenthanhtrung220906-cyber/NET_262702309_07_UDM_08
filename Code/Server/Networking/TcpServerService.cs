@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json;
 using Chat.Server.Configuration;
 using Chat.Server.Sessions;
 using Chat.Server.State;
@@ -12,43 +13,34 @@ namespace Chat.Server.Networking;
 
 public sealed class TcpServerService : IAsyncDisposable
 {
-    // Tránh Start và Stop chạy cùng lúc
     private readonly object _lifecycleLock = new();
 
-    // Cấu hình Server
     private readonly ServerConfig _config;
 
-    // Quản lý phiên
     private readonly SessionManager _sessionManager;
 
-    // Hàm xử lý phiên, SV-03 sẽ truyền MessageDispatcher
+    private readonly MessageDispatcher _dispatcher;
+
+    // Dùng để chạy luồng phiên tùy chọn
     private readonly SessionHandler? _sessionHandler;
 
-    // Kiểm tra AccountStore trước khi chạy
     private readonly Func<bool> _accountStoreReady;
 
-    // Danh sách Client đang kết nối
     private readonly ConcurrentDictionary<
         Guid,
         ClientRegistration> _clients = new();
 
-    // TCP Listener
     private TcpListener? _listener;
 
-    // Token dùng để dừng Server
     private CancellationTokenSource?
         _serverCancellation;
 
-    // Task nhận Client
     private Task? _acceptLoopTask;
 
-    // Task dừng Server
     private Task? _stopTask;
 
-    // Trạng thái Server
     private int _state = (int)ServerState.Stopped;
 
-    // Lưu trạng thái cũ/mới để báo event sau khi thoát lock
     private readonly record struct StateChange(
         ServerState OldState,
         ServerState NewState);
@@ -57,7 +49,8 @@ public sealed class TcpServerService : IAsyncDisposable
         ServerConfig config,
         SessionHandler? sessionHandler = null,
         Func<bool>? accountStoreReady = null,
-        SessionManager? sessionManager = null)
+        SessionManager? sessionManager = null,
+        MessageDispatcher? dispatcher = null)
     {
         ArgumentNullException.ThrowIfNull(config);
 
@@ -70,28 +63,30 @@ public sealed class TcpServerService : IAsyncDisposable
             accountStoreReady ?? (() => true);
 
         _sessionManager =
-            sessionManager ?? new SessionManager();
+            sessionManager
+            ?? dispatcher?.SessionManager
+            ?? new SessionManager();
+
+        _dispatcher =
+            dispatcher
+            ?? new MessageDispatcher(_sessionManager);
     }
 
-    // Lấy cấu hình Server
     public ServerConfig Config => _config;
 
-    // Lấy SessionManager
     public SessionManager Sessions => _sessionManager;
 
-    // Lấy trạng thái Server
+    public MessageDispatcher Dispatcher => _dispatcher;
+
     public ServerState State =>
         (ServerState)Volatile.Read(ref _state);
 
-    // Kiểm tra Server có đang chạy không
     public bool IsRunning =>
         State == ServerState.Running;
 
-    // Số Client đang kết nối
     public int ConnectedClientCount =>
         _clients.Count;
 
-    // Các event cho GUI, Logger
     public event EventHandler<
         ServerStateChangedEventArgs>? StateChanged;
 
@@ -110,7 +105,6 @@ public sealed class TcpServerService : IAsyncDisposable
     public event EventHandler<
         ServerFaultedEventArgs>? AcceptLoopFaulted;
 
-    // Khởi động Server
     public Task StartAsync(
         CancellationToken cancellationToken = default)
     {
@@ -124,17 +118,14 @@ public sealed class TcpServerService : IAsyncDisposable
         {
             lock (_lifecycleLock)
             {
-                // Không cho khởi động hai lần
                 if (State != ServerState.Stopped)
                 {
                     throw new InvalidOperationException(
                         $"Server đang ở trạng thái {State}.");
                 }
 
-                // Kiểm tra cấu hình
                 _config.Validate();
 
-                // Kiểm tra AccountStore
                 if (!_accountStoreReady())
                 {
                     throw new InvalidOperationException(
@@ -150,12 +141,10 @@ public sealed class TcpServerService : IAsyncDisposable
 
                 try
                 {
-                    // Tạo TCP Listener
                     listener = new TcpListener(
                         _config.GetBindAddress(),
                         _config.Port);
 
-                    // Bắt đầu lắng nghe
                     listener.Start(
                         _config.MaxConnections);
 
@@ -166,7 +155,6 @@ public sealed class TcpServerService : IAsyncDisposable
                     _serverCancellation =
                         serverCancellation;
 
-                    // Chạy vòng lặp nhận Client
                     _acceptLoopTask =
                         AcceptLoopAsync(
                             listener,
@@ -199,7 +187,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
         finally
         {
-            // Báo event sau khi đã thoát lock
             RaiseStateChanged(startingChange);
             RaiseStateChanged(runningChange);
             RaiseStateChanged(stoppedChange);
@@ -208,7 +195,6 @@ public sealed class TcpServerService : IAsyncDisposable
         return Task.CompletedTask;
     }
 
-    // Dừng Server
     public Task StopAsync(
         CancellationToken cancellationToken = default)
     {
@@ -232,14 +218,12 @@ public sealed class TcpServerService : IAsyncDisposable
                 stoppingChange =
                     SetState(ServerState.Stopping);
 
-                // Chạy nền để không giữ lock khi báo event
                 stopTask = Task.Run(StopCoreAsync);
 
                 _stopTask = stopTask;
             }
         }
 
-        // Báo event ngoài lock
         RaiseStateChanged(stoppingChange);
 
         return WaitForStopAsync(
@@ -247,13 +231,11 @@ public sealed class TcpServerService : IAsyncDisposable
             cancellationToken);
     }
 
-    // Giải phóng Server
     public async ValueTask DisposeAsync()
     {
         await StopAsync();
     }
 
-    // Vòng lặp nhận Client
     private async Task AcceptLoopAsync(
         TcpListener listener,
         CancellationToken cancellationToken)
@@ -305,7 +287,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Tạo phiên và đăng ký Client mới
     private void RegisterClient(
         TcpClient client,
         CancellationToken cancellationToken)
@@ -315,11 +296,8 @@ public sealed class TcpServerService : IAsyncDisposable
         IPEndPoint? remoteEndPoint =
             GetRemoteEndPoint(client);
 
-        // Server đã đầy
         if (_clients.Count >= _config.MaxConnections)
         {
-            // Gửi SERVER_FULL ở task riêng
-            // để không chặn AcceptLoop
             _ = Task.Run(
                 () => RejectForCapacityAsync(
                     client,
@@ -334,7 +312,6 @@ public sealed class TcpServerService : IAsyncDisposable
 
         try
         {
-            // Tạo phiên mới
             session = new ClientSession(
                 connectionId,
                 client);
@@ -352,7 +329,6 @@ public sealed class TcpServerService : IAsyncDisposable
             return;
         }
 
-        // Đăng ký phiên vào SessionManager
         if (!_sessionManager.Register(session))
         {
             session.Close();
@@ -389,7 +365,6 @@ public sealed class TcpServerService : IAsyncDisposable
         RaiseClientAccepted(
             registration.ToEventArgs());
 
-        // Mỗi phiên chạy riêng
         registration.HandlerTask =
             Task.Run(
                 () => RunSessionAsync(
@@ -397,7 +372,6 @@ public sealed class TcpServerService : IAsyncDisposable
                     cancellationToken));
     }
 
-    // Gửi lỗi SERVER_FULL khi Server đầy
     private async Task RejectForCapacityAsync(
         TcpClient client,
         Guid connectionId,
@@ -418,7 +392,6 @@ public sealed class TcpServerService : IAsyncDisposable
 
             NetworkStream stream = client.GetStream();
 
-            // Best-effort, gửi tối đa 1 giây
             await FrameCodec.WritePacketAsync(
                 stream,
                 errorPacket,
@@ -457,17 +430,15 @@ public sealed class TcpServerService : IAsyncDisposable
 
         try
         {
-            if (_sessionHandler is null)
+            if (_sessionHandler is not null)
             {
-                // SV-02 chưa có dispatcher,
-                // giữ phiên đến khi Server dừng
-                await Task.Delay(
-                    Timeout.InfiniteTimeSpan,
+                await _sessionHandler(
+                    session,
                     cancellationToken);
             }
             else
             {
-                await _sessionHandler(
+                await RunSessionLoopAsync(
                     session,
                     cancellationToken);
             }
@@ -491,7 +462,127 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Dừng Listener và đóng phiên
+    // Đọc packet và chuyển cho MessageDispatcher
+    private async Task RunSessionLoopAsync(
+        ClientSession session,
+        CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested
+            && !session.IsClosed)
+        {
+            byte[]? payload;
+
+            try
+            {
+                payload = await FrameCodec.ReadFrameAsync(
+                    session.NetworkStream,
+                    cancellationToken);
+            }
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (EndOfStreamException)
+            {
+                break;
+            }
+            catch (TimeoutException)
+            {
+                break;
+            }
+            catch (IOException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+
+            if (payload is null)
+            {
+                break;
+            }
+
+            Packet? packet;
+
+            try
+            {
+                packet = PacketSerializer.Deserialize(
+                    payload);
+            }
+            catch (NotSupportedException exception)
+            {
+                bool unsupportedVersion =
+                    exception.Message
+                        == ErrorCodes.UnsupportedVersion;
+
+                string code =
+                    unsupportedVersion
+                        ? ErrorCodes.UnsupportedVersion
+                        : ErrorCodes.UnsupportedType;
+
+                await MessageDispatcher.SendErrorAsync(
+                    session,
+                    code,
+                    "Packet không được hỗ trợ.",
+                    TryGetRequestId(payload),
+                    cancellationToken);
+
+                // Version không hỗ trợ thì đóng kết nối
+                if (unsupportedVersion)
+                {
+                    break;
+                }
+
+                continue;
+            }
+            catch (JsonException)
+            {
+                await MessageDispatcher.SendErrorAsync(
+                    session,
+                    ErrorCodes.InvalidRequest,
+                    "Packet không hợp lệ.",
+                    TryGetRequestId(payload),
+                    cancellationToken);
+
+                continue;
+            }
+
+            bool continueSession;
+
+            try
+            {
+                continueSession =
+                    await _dispatcher.DispatchAsync(
+                        session,
+                        packet,
+                        cancellationToken);
+            }
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            if (!continueSession)
+            {
+                break;
+            }
+        }
+    }
+
+    private static Guid? TryGetRequestId(
+        byte[] payload)
+    {
+        return PacketSerializer.TryExtractRequestId(
+            payload,
+            out Guid requestId)
+            ? requestId
+            : null;
+    }
+
     private async Task StopCoreAsync()
     {
         TcpListener? listener;
@@ -505,7 +596,6 @@ public sealed class TcpServerService : IAsyncDisposable
             acceptLoopTask = _acceptLoopTask;
         }
 
-        // Hủy vòng lặp nhận Client
         try
         {
             serverCancellation?.Cancel();
@@ -515,7 +605,6 @@ public sealed class TcpServerService : IAsyncDisposable
             // Đã giải phóng
         }
 
-        // Dừng Listener
         try
         {
             listener?.Stop();
@@ -525,7 +614,6 @@ public sealed class TcpServerService : IAsyncDisposable
             // Đã dừng
         }
 
-        // Chờ AcceptLoop dừng xong rồi mới lấy danh sách
         if (acceptLoopTask is not null)
         {
             try
@@ -541,7 +629,6 @@ public sealed class TcpServerService : IAsyncDisposable
         ClientRegistration[] registrations =
             _clients.Values.ToArray();
 
-        // Đóng tất cả phiên
         foreach (ClientRegistration registration
                  in registrations)
         {
@@ -576,7 +663,6 @@ public sealed class TcpServerService : IAsyncDisposable
             {
                 try
                 {
-                    // Chờ tối đa 5 giây
                     await Task.WhenAll(handlerTasks)
                         .WaitAsync(
                             TimeSpan.FromSeconds(5));
@@ -611,12 +697,10 @@ public sealed class TcpServerService : IAsyncDisposable
                     SetState(ServerState.Stopped);
             }
 
-            // Báo event ngoài lock
             RaiseStateChanged(stoppedChange);
         }
     }
 
-    // Xóa Client khỏi danh sách và SessionManager
     private void RemoveClient(
         ClientRegistration registration)
     {
@@ -640,7 +724,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Đổi trạng thái Server
     private StateChange? SetState(
         ServerState newState)
     {
@@ -661,7 +744,6 @@ public sealed class TcpServerService : IAsyncDisposable
             newState);
     }
 
-    // Báo event StateChanged, luôn gọi ngoài lock
     private void RaiseStateChanged(
         StateChange? change)
     {
@@ -684,7 +766,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Lấy địa chỉ Client
     private static IPEndPoint?
         GetRemoteEndPoint(TcpClient client)
     {
@@ -699,7 +780,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Event Client kết nối
     private void RaiseClientAccepted(
         ClientConnectionEventArgs args)
     {
@@ -713,7 +793,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Event Client ngắt kết nối
     private void RaiseClientDisconnected(
         ClientConnectionEventArgs args)
     {
@@ -727,7 +806,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Event Server đầy
     private void RaiseClientRejected(
         ClientRejectedEventArgs args)
     {
@@ -741,7 +819,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Event Client bị lỗi
     private void RaiseClientFaulted(
         ClientFaultedEventArgs args)
     {
@@ -755,7 +832,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Event vòng lặp bị lỗi
     private void RaiseAcceptLoopFaulted(
         Exception exception)
     {
@@ -772,7 +848,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Chờ Server dừng xong
     private static async Task WaitForStopAsync(
         Task stopTask,
         CancellationToken cancellationToken)
@@ -781,7 +856,6 @@ public sealed class TcpServerService : IAsyncDisposable
             cancellationToken);
     }
 
-    // Thông tin một Client
     private sealed class ClientRegistration
     {
         public ClientRegistration(
@@ -807,12 +881,10 @@ public sealed class TcpServerService : IAsyncDisposable
     }
 }
 
-// Hàm xử lý phiên, SV-03 truyền MessageDispatcher vào
 public delegate Task SessionHandler(
     ClientSession session,
     CancellationToken cancellationToken);
 
-// Event Client kết nối
 public sealed class ClientConnectionEventArgs : EventArgs
 {
     public ClientConnectionEventArgs(
@@ -832,7 +904,6 @@ public sealed class ClientConnectionEventArgs : EventArgs
     public IPEndPoint? RemoteEndPoint { get; }
 }
 
-// Event Client bị từ chối
 public sealed class ClientRejectedEventArgs : EventArgs
 {
     public ClientRejectedEventArgs(
@@ -852,7 +923,6 @@ public sealed class ClientRejectedEventArgs : EventArgs
     public string Reason { get; }
 }
 
-// Event Client bị lỗi
 public sealed class ClientFaultedEventArgs : EventArgs
 {
     public ClientFaultedEventArgs(
@@ -872,7 +942,6 @@ public sealed class ClientFaultedEventArgs : EventArgs
     public Exception Exception { get; }
 }
 
-// Event Server bị lỗi
 public sealed class ServerFaultedEventArgs : EventArgs
 {
     public ServerFaultedEventArgs(
@@ -884,7 +953,6 @@ public sealed class ServerFaultedEventArgs : EventArgs
     public Exception Exception { get; }
 }
 
-// Event trạng thái Server thay đổi
 public sealed class ServerStateChangedEventArgs : EventArgs
 {
     public ServerStateChangedEventArgs(
