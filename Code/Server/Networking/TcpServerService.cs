@@ -3,8 +3,10 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
 using Chat.Server.Configuration;
+using Chat.Server.Handlers;
 using Chat.Server.Sessions;
 using Chat.Server.State;
+using Chat.Server.Storage;
 using Chat.Shared.Protocol;
 using Chat.Shared.Protocol.DTOs;
 using Chat.Shared.Serialization;
@@ -19,9 +21,12 @@ public sealed class TcpServerService : IAsyncDisposable
 
     private readonly SessionManager _sessionManager;
 
+    private readonly MessageStore _messageStore;
+
+    private readonly ChatHandler _chatHandler;
+
     private readonly MessageDispatcher _dispatcher;
 
-    // Dùng để chạy luồng phiên tùy chọn
     private readonly SessionHandler? _sessionHandler;
 
     private readonly Func<bool> _accountStoreReady;
@@ -50,7 +55,8 @@ public sealed class TcpServerService : IAsyncDisposable
         SessionHandler? sessionHandler = null,
         Func<bool>? accountStoreReady = null,
         SessionManager? sessionManager = null,
-        MessageDispatcher? dispatcher = null)
+        MessageDispatcher? dispatcher = null,
+        MessageStore? messageStore = null)
     {
         ArgumentNullException.ThrowIfNull(config);
 
@@ -62,19 +68,37 @@ public sealed class TcpServerService : IAsyncDisposable
         _accountStoreReady =
             accountStoreReady ?? (() => true);
 
+        _messageStore =
+            messageStore ?? new MessageStore();
+
         _sessionManager =
             sessionManager
             ?? dispatcher?.SessionManager
             ?? new SessionManager();
 
+        _chatHandler = new ChatHandler(
+            _sessionManager,
+            _messageStore);
+
         _dispatcher =
             dispatcher
             ?? new MessageDispatcher(_sessionManager);
+
+        if (!_dispatcher.HasHandler(MessageType.ChatSend))
+        {
+            _dispatcher.RegisterHandler(
+                MessageType.ChatSend,
+                _chatHandler.HandleAsync);
+        }
     }
 
     public ServerConfig Config => _config;
 
     public SessionManager Sessions => _sessionManager;
+
+    public MessageStore Messages => _messageStore;
+
+    public ChatHandler ChatHandler => _chatHandler;
 
     public MessageDispatcher Dispatcher => _dispatcher;
 
@@ -147,6 +171,10 @@ public sealed class TcpServerService : IAsyncDisposable
 
                     listener.Start(
                         _config.MaxConnections);
+
+                    // Kho tin và Sequence bắt đầu lại
+                    // mỗi lần Server chạy
+                    _messageStore.Reset();
 
                     serverCancellation =
                         new CancellationTokenSource();
@@ -421,7 +449,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Xử lý một phiên
     private async Task RunSessionAsync(
         ClientRegistration registration,
         CancellationToken cancellationToken)
@@ -462,7 +489,6 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
-    // Đọc packet và chuyển cho MessageDispatcher
     private async Task RunSessionLoopAsync(
         ClientSession session,
         CancellationToken cancellationToken)
