@@ -16,6 +16,10 @@ public sealed class ClientState
 
     private Dictionary<Guid, ContactState> _contacts = new();
 
+    private sealed record UidQuery(Guid RequestId, string Uid, long Revision);
+    private UidQuery? _query;
+    public UserSearchResult? SearchResult { get; private set; }
+
     private readonly Dictionary<Guid, Conversation> _conversations = new();
     private readonly HashSet<Guid> _messageIds = new();
     private readonly SortedSet<ChatMessage> _history = new(Conversation.BySequence);
@@ -39,6 +43,7 @@ public sealed class ClientState
 
     public void EndSession()
     {
+        ClearSearch();
         CurrentUser = null;
         OnlineRevision = -1;
         _contacts.Clear();
@@ -86,7 +91,62 @@ public sealed class ClientState
         foreach (var (id, conversation) in _conversations)
             conversation.Contact = next[id];
         OnlineRevision = snapshot.Revision;
+        if (SearchResult is { } visible)
+            SearchResult = ResultFromSnapshot(visible.User);
         return true;
+    }
+
+    public static bool IsValidUid(string? uid) =>
+        uid is { Length: ProtocolConstants.UidLength } && uid.All(char.IsAsciiDigit);
+
+    public void ClearSearch()
+    {
+        _query = null;
+        SearchResult = null;
+    }
+
+    public Guid? BeginUserSearch(string uid)
+    {
+        ClearSearch();
+        if (CurrentUser is null || !IsValidUid(uid) || uid == CurrentUser.Uid) return null;
+        _query = new UidQuery(Guid.NewGuid(), uid, OnlineRevision);
+        return _query.RequestId;
+    }
+
+    // Chỉ cập nhật thẻ kết quả. Chưa thêm liên hệ hoặc mở hội thoại khi người dùng chưa bấm Chat.
+    public bool TryApplySearchResult(Guid requestId, UserSearchResult result)
+    {
+        if (_query is not { } query || query.RequestId != requestId) return false;
+        _query = null;
+        if (CurrentUser is null || result?.User is not { } user || user.Uid != query.Uid
+            || user.UserId == Guid.Empty || user.UserId == CurrentUser.UserId
+            || string.IsNullOrWhiteSpace(user.DisplayName)) return false;
+
+        if (FindContact(user.UserId) is { } known && known.User.Uid != user.Uid) return false;
+        if (_contacts.Values.Any(c => c.User.Uid == user.Uid && c.User.UserId != user.UserId)) return false;
+
+        // USER_LIST nhận sau lúc gửi yêu cầu có độ ưu tiên cao hơn isOnline trong kết quả.
+        SearchResult = OnlineRevision > query.Revision ? ResultFromSnapshot(user) : result;
+        return true;
+    }
+
+    private UserSearchResult ResultFromSnapshot(UserInfo user)
+    {
+        var contact = FindContact(user.UserId);
+        return new UserSearchResult
+        {
+            User = contact?.IsOnline == true ? contact.User : user,
+            IsOnline = contact?.IsOnline == true
+        };
+    }
+
+    public ContactState? OpenSearchResult()
+    {
+        if (SearchResult is not { } result) return null;
+        // UpdateContact tái sử dụng Conversation theo UserId, kể cả khi hồ sơ thay đổi.
+        var contact = UpdateContact(result.User, result.IsOnline, openChat: true);
+        ClearSearch();
+        return contact;
     }
 
     /// <summary>

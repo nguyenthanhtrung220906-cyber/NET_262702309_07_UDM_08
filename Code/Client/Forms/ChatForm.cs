@@ -19,6 +19,8 @@ public partial class ChatForm : Form
     private const int HistoryPageSize = 50;
     private readonly System.Windows.Forms.Timer _pendingTimer = new() { Interval = 250 };
     private TextMessageSession? _messages;
+    private IUserSearchService? _userSearchService;
+    private CancellationTokenSource? _searchCancellation;
     private int _shownConfirmedCount;
     private readonly Panel _historyNavigation = new();
     private readonly Button _older = new();
@@ -34,7 +36,6 @@ public partial class ChatForm : Form
     // Các thao tác của form được chuyển cho bên quản lý phiên và dịch vụ mạng.
     public event Action? LogoutRequested;
     public event Action? LoginRequested;
-    public event Action<string>? SearchRequested;
     public event Action<Guid, string>? SendRequested;
 
     public ChatForm()
@@ -45,12 +46,6 @@ public partial class ChatForm : Form
         InitializeHistory();
         _pendingTimer.Tick += (_, _) => _messages?.CheckTimeouts(DateTimeOffset.UtcNow);
         _uidLink.LinkClicked += CopyUid;
-        _uidInput.TextChanged += (_, _) =>
-        {
-            _searchResultPanel.Visible = false;
-            UpdateSearchButton();
-        };
-        _searchButton.Click += (_, _) => SearchRequested?.Invoke(_uidInput.Text);
         _messageInput.TextChanged += (_, _) => UpdateComposer();
         _sendButton.Click += SendMessage;
         _emojiButton.Click += ShowEmojiPicker;
@@ -58,6 +53,8 @@ public partial class ChatForm : Form
         Load += (_, _) => SetConnectionState(_connectionState);
         Disposed += (_, _) =>
         {
+            _searchCancellation?.Cancel();
+            _userSearchService = null;
             _state.EndSession();
             _pendingTimer.Dispose();
             _messages?.Dispose();
@@ -92,13 +89,15 @@ public partial class ChatForm : Form
 
     private void ReplaceSession(ClientState next)
     {
+        ResetSearch();
+        _userSearchService = null;
         _pendingTimer.Stop();
         _messages?.Dispose();
         _messages = null;
         _state.EndSession();
         _state = next;
         _uidInput.Clear();
-        _searchResultPanel.Visible = false;
+        UpdateSearchButton();
         _messageInput.Clear();
         _replyPreview.Visible = false;
         RefreshContacts(null);
@@ -124,7 +123,9 @@ public partial class ChatForm : Form
 
     public void ApplyUserList(UserListPayload snapshot) => RunInSession(session =>
     {
-        if (session.ApplyUserList(snapshot)) RefreshContacts(_contactId);
+        if (!session.ApplyUserList(snapshot)) return;
+        RefreshContacts(_contactId);
+        if (session.SearchResult is { } result) ShowSearchResult(result);
     });
 
     /// <summary>Nhận ChatMessage từ CHAT_RECEIVE hoặc ACK, giữ nguyên liên hệ đang chọn.</summary>
@@ -376,8 +377,7 @@ public partial class ChatForm : Form
             ? LogoutRequested is not null
             : state == ConnectionState.Disconnected && LoginRequested is not null;
 
-        _uidInput.Enabled = connected;
-        if (!connected) _searchResultPanel.Visible = false;
+        if (!connected) ResetSearch();
         UpdateSearchButton();
         UpdateComposer();
     }
@@ -395,12 +395,148 @@ public partial class ChatForm : Form
         request();
     }
 
+    /// <summary>Gắn dịch vụ tìm kiếm của phiên sau SetCurrentUser.</summary>
+    public void BindUserSearchService(IUserSearchService service)
+    {
+        ArgumentNullException.ThrowIfNull(service);
+        if (_state.CurrentUser is null)
+            throw new InvalidOperationException("Cần đăng nhập trước khi gắn dịch vụ tìm UID.");
+        ResetSearch();
+        _userSearchService = service;
+        UpdateSearchButton();
+    }
+
+    private void ResetSearch()
+    {
+        var previous = _searchCancellation;
+        _searchCancellation = null;
+        _state.ClearSearch();
+        _searchResultPanel.Visible = false;
+        _resultAvatar.Image = null;
+        _resultName.Text = _resultUid.Text = _resultPresence.Text = _searchNotice.Text = "";
+        previous?.Cancel();
+    }
+
     private void UpdateSearchButton()
     {
+        _uidInput.Enabled = _connectionState == ConnectionState.Connected
+            && _state.CurrentUser != null && _userSearchService != null;
+        _searchButton.Enabled = _uidInput.Enabled && _searchCancellation is null
+            && ClientState.IsValidUid(_uidInput.Text) && _uidInput.Text != _state.CurrentUser?.Uid;
+    }
+
+    private void UidInputChanged(object? sender, EventArgs e)
+    {
+        ResetSearch();
+        UpdateSearchButton();
         string uid = _uidInput.Text;
-        _searchButton.Enabled = _connectionState == ConnectionState.Connected
-            && SearchRequested is not null
-            && uid.Length == ProtocolConstants.UidLength && uid.All(char.IsAsciiDigit);
+        if (!_uidInput.Enabled || uid.Length == 0) return;
+        // Không cắt 7 chữ số thành 6 khi dán, tránh vô tình tìm một người khác.
+        if (uid.Length > ProtocolConstants.UidLength || !uid.All(char.IsAsciiDigit))
+            ShowSearchNotice(ErrorCodes.InvalidUid);
+        else if (uid == _state.CurrentUser?.Uid)
+            ShowSearchNotice(ErrorCodes.InvalidReceiver);
+    }
+
+    private void UidInputKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.KeyCode is not (Keys.Enter or Keys.Escape)) return;
+        e.SuppressKeyPress = true;
+        if (e.KeyCode == Keys.Escape)
+        {
+            if (_uidInput.TextLength == 0) ResetSearch();
+            else _uidInput.Clear();
+        }
+        else if (_searchButton.Enabled) _searchButton.PerformClick();
+        else if (!ClientState.IsValidUid(_uidInput.Text)) ShowSearchNotice(ErrorCodes.InvalidUid);
+    }
+
+    private async void SearchUid(object? sender, EventArgs e)
+    {
+        if (!_searchButton.Enabled || _userSearchService is not { } service) return;
+        string uid = _uidInput.Text;
+        if (_state.BeginUserSearch(uid) is not Guid requestId) return;
+        using var cancellation = new CancellationTokenSource();
+        _searchCancellation = cancellation;
+        UpdateSearchButton();
+        ShowSearchNotice(null);
+
+        try
+        {
+            // await trở về UI thread. Không dùng kết quả đã bị hủy, kể cả khi nhập lại cùng UID.
+            var reply = await service.SearchAsync(requestId, new SearchUserRequest { Uid = uid }, cancellation.Token)
+                .WaitAsync(ProtocolConstants.RequestResponseTimeout, cancellation.Token);
+            if (cancellation != _searchCancellation || IsDisposed || Disposing) return;
+            if (reply.RequestId != requestId)
+                ShowSearchNotice(ErrorCodes.InvalidRequest);
+            else if (reply.ErrorCode != null)
+                ShowSearchNotice(reply.ErrorCode);
+            else if (reply.Result != null && _state.TryApplySearchResult(requestId, reply.Result))
+                ShowSearchResult(_state.SearchResult!);
+            else
+                ShowSearchNotice(ErrorCodes.InvalidRequest);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            if (cancellation != _searchCancellation || IsDisposed || Disposing) return;
+            ShowSearchNotice(error is TimeoutException or OperationCanceledException
+                ? "TIMEOUT" : ErrorCodes.InternalError);
+            cancellation.Cancel();
+        }
+        finally
+        {
+            if (cancellation == _searchCancellation && !IsDisposed && !Disposing)
+            {
+                _searchCancellation = null;
+                if (_state.SearchResult is null) _state.ClearSearch();
+                UpdateSearchButton();
+            }
+        }
+    }
+
+    private void ShowSearchNotice(string? errorCode)
+    {
+        _resultCard.Visible = false;
+        _searchNotice.Text = errorCode switch
+        {
+            null => "Đang tìm người dùng…",
+            ErrorCodes.InvalidUid => "Nhập đúng 6 chữ số từ 0 đến 9.",
+            ErrorCodes.InvalidReceiver => "Đây là UID của bạn.",
+            ErrorCodes.UserNotFound => "Không tìm thấy người dùng có UID này.",
+            ErrorCodes.InvalidRequest => "Kết quả không khớp. Hãy tìm lại.",
+            "TIMEOUT" => "Hết thời gian chờ. Hãy thử lại.",
+            _ => "Không thể tìm người dùng. Hãy thử lại."
+        };
+        _searchNotice.ForeColor = errorCode == null ? Color.MidnightBlue : Color.Firebrick;
+        _searchNotice.Visible = true;
+        _searchResultPanel.MinimumSize = new Size(0, LogicalToDeviceUnits(52));
+        _searchResultPanel.Height = _searchResultPanel.MinimumSize.Height;
+        _searchResultPanel.Visible = true;
+    }
+
+    private void ShowSearchResult(UserSearchResult result)
+    {
+        _searchNotice.Visible = false;
+        _resultAvatar.Image = _avatars.GetAvatar(result.User.AvatarId);
+        _resultName.Text = result.User.DisplayName;
+        _resultUid.Text = $"UID {result.User.Uid}";
+        _resultPresence.Text = result.IsOnline ? "Trực tuyến" : "Ngoại tuyến";
+        _resultPresence.ForeColor = result.IsOnline ? Color.FromArgb(14, 114, 75) : Color.FromArgb(80, 95, 118);
+        _resultCard.Visible = true;
+        _searchResultPanel.MinimumSize = new Size(0, LogicalToDeviceUnits(92));
+        _searchResultPanel.Height = _searchResultPanel.MinimumSize.Height;
+        _searchResultPanel.Visible = true;
+    }
+
+    private void OpenSearchResult(object? sender, EventArgs e)
+    {
+        if (_connectionState != ConnectionState.Connected || _state.OpenSearchResult() is not { } contact)
+            return;
+        _uidInput.Clear();
+        RefreshContacts(contact.User.UserId);
+        _contactsPanel.ScrollControlIntoView(_contactItems[contact.User.UserId]);
+        if (_messageInput.Enabled) _messageInput.Focus();
     }
 
     private void UpdateComposer()
@@ -702,3 +838,11 @@ public sealed class TextMessageSession : IDisposable
         _outbox.Clear();
     }
 }
+
+/// <summary>Dịch vụ của TV3 đối chiếu RequestId và chuyển phản hồi SEARCH_USER_RESULT hoặc ERROR.</summary>
+public interface IUserSearchService
+{
+    Task<UserSearchReply> SearchAsync(Guid requestId, SearchUserRequest request, CancellationToken token);
+}
+
+public sealed record UserSearchReply(Guid RequestId, UserSearchResult? Result, string? ErrorCode = null);
