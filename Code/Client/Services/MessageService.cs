@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
+using System.IO;
 using Chat.Client.Networking;
 using Chat.Client.State;
-using Chat.Shared.Models;
 using Chat.Shared.Protocol;
 using Chat.Shared.Protocol.DTOs;
 using Chat.Shared.Serialization;
@@ -11,76 +11,72 @@ namespace Chat.Client.Services;
 public sealed class MessageService : IDisposable
 {
     private readonly ClientConnectionService _connection;
-    private readonly ConcurrentDictionary<string, PendingMessage> _pending = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<Guid, PendingMessage> _pending = new();
     private bool _disposed;
 
     public MessageService(ClientConnectionService connection)
     {
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
-        _connection.Dispatcher.Register(MessageType.Ack, HandleAck);
-        _connection.Dispatcher.Register(MessageType.ChatReceive, HandleChatReceive);
-        _connection.Dispatcher.Register(MessageType.Error, HandleError);
+        _connection.Dispatcher.AckReceived += HandleAck;
+        _connection.Dispatcher.ChatPacketReceived += HandleChatReceive;
+        _connection.Dispatcher.ErrorReceived += HandleError;
         _connection.Disconnected += HandleDisconnected;
     }
 
     public event Action<ChatReceivePayload>? MessageReceived;
-    public event Action<string, MessageStatus, string?>? MessageStatusChanged;
+    public event Action<Guid, MessageStatus, string?>? MessageStatusChanged;
 
     public Task<AckPayload> SendChatAsync(
         Guid receiverId,
         string content,
-        CancellationToken cancellationToken = default)
-    {
-        var payload = new ChatSendRequest
-        {
-            ReceiverId = receiverId,
-            Content = content
-        };
-
-        return SendAndWaitAckAsync(MessageType.ChatSend, receiverId, payload, cancellationToken);
-    }
+        CancellationToken cancellationToken = default) =>
+        SendAndWaitAckAsync(
+            MessageType.ChatSend,
+            receiverId,
+            new ChatSendRequest { ReceiverId = receiverId, Content = content },
+            cancellationToken);
 
     public Task<AckPayload> SendReplyAsync(
         Guid receiverId,
         Guid replyToMessageId,
         string content,
-        CancellationToken cancellationToken = default)
-    {
-        var payload = new ReplySendRequest
-        {
-            ReceiverId = receiverId,
-            ReplyToMessageId = replyToMessageId,
-            Content = content
-        };
-
-        return SendAndWaitAckAsync(MessageType.ReplySend, receiverId, payload, cancellationToken);
-    }
+        CancellationToken cancellationToken = default) =>
+        SendAndWaitAckAsync(
+            MessageType.ReplySend,
+            receiverId,
+            new ReplySendRequest
+            {
+                ReceiverId = receiverId,
+                ReplyToMessageId = replyToMessageId,
+                Content = content
+            },
+            cancellationToken);
 
     public Task<AckPayload> SendForwardAsync(
         Guid receiverId,
         Guid sourceMessageId,
-        CancellationToken cancellationToken = default)
-    {
-        var payload = new ForwardSendRequest
-        {
-            ReceiverId = receiverId,
-            SourceMessageId = sourceMessageId
-        };
-
-        return SendAndWaitAckAsync(MessageType.ForwardSend, receiverId, payload, cancellationToken);
-    }
+        CancellationToken cancellationToken = default) =>
+        SendAndWaitAckAsync(
+            MessageType.ForwardSend,
+            receiverId,
+            new ForwardSendRequest
+            {
+                ReceiverId = receiverId,
+                SourceMessageId = sourceMessageId
+            },
+            cancellationToken);
 
     private async Task<AckPayload> SendAndWaitAckAsync<TPayload>(
-        string messageType,
-        Guid receiverId,
-        TPayload payload,
-        CancellationToken cancellationToken)
+    string messageType,
+    Guid receiverId,
+    TPayload payload,
+    CancellationToken cancellationToken)
+    where TPayload : class
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        Guid requestGuid = Guid.NewGuid();
-        string requestId = requestGuid.ToString("N");
-        var pending = new PendingMessage(requestGuid, receiverId, messageType, DateTimeOffset.UtcNow);
+        Guid requestId = Guid.NewGuid();
+        var pending = new PendingMessage(requestId, receiverId, messageType, DateTimeOffset.UtcNow);
 
         if (!_pending.TryAdd(requestId, pending))
             throw new InvalidOperationException($"Duplicate pending requestId: {requestId}");
@@ -103,7 +99,7 @@ public sealed class MessageService : IDisposable
 
             AckPayload ack = await pending.Completion.Task.ConfigureAwait(false);
             pending.Status = MessageStatus.Sent;
-            MessageStatusChanged?.Invoke(requestId, MessageStatus.Sent, ack.Message.Id.ToString());
+            MessageStatusChanged?.Invoke(requestId, MessageStatus.Sent, ack.Message.MessageId.ToString());
             return ack;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -130,16 +126,17 @@ public sealed class MessageService : IDisposable
 
     private void HandleAck(Packet packet)
     {
-        if (string.IsNullOrWhiteSpace(packet.RequestId))
+        if (packet.RequestId is not Guid requestId)
             return;
 
-        if (!_pending.TryRemove(packet.RequestId, out PendingMessage? pending))
+        if (!_pending.TryRemove(requestId, out PendingMessage? pending))
             return;
 
-        AckPayload? ack = PacketSerializer.DeserializePayload<AckPayload>(packet);
+        AckPayload? ack = TryDeserialize<AckPayload>(packet);
         if (ack is null)
         {
             pending.Status = MessageStatus.Failed;
+            MessageStatusChanged?.Invoke(requestId, MessageStatus.Failed, "Invalid ACK payload.");
             pending.Completion.TrySetException(new InvalidOperationException("Invalid ACK payload."));
             return;
         }
@@ -150,30 +147,30 @@ public sealed class MessageService : IDisposable
 
     private void HandleChatReceive(Packet packet)
     {
-        ChatReceivePayload? payload = PacketSerializer.DeserializePayload<ChatReceivePayload>(packet);
+        ChatReceivePayload? payload = TryDeserialize<ChatReceivePayload>(packet);
         if (payload is not null)
             MessageReceived?.Invoke(payload);
     }
 
     private void HandleError(Packet packet)
     {
-        if (string.IsNullOrWhiteSpace(packet.RequestId))
+        if (packet.RequestId is not Guid requestId)
             return;
 
-        if (!_pending.TryRemove(packet.RequestId, out PendingMessage? pending))
+        if (!_pending.TryRemove(requestId, out PendingMessage? pending))
             return;
 
-        ErrorPayload? error = PacketSerializer.DeserializePayload<ErrorPayload>(packet);
+        ErrorPayload? error = TryDeserialize<ErrorPayload>(packet);
         string message = error?.Message ?? error?.Code ?? "Server returned an error.";
 
         pending.Status = MessageStatus.Failed;
-        MessageStatusChanged?.Invoke(packet.RequestId, MessageStatus.Failed, message);
+        MessageStatusChanged?.Invoke(requestId, MessageStatus.Failed, message);
         pending.Completion.TrySetException(new InvalidOperationException(message));
     }
 
     private void HandleDisconnected()
     {
-        foreach (string key in _pending.Keys.ToArray())
+        foreach (Guid key in _pending.Keys.ToArray())
         {
             if (_pending.TryRemove(key, out PendingMessage? pending))
             {
@@ -184,11 +181,26 @@ public sealed class MessageService : IDisposable
         }
     }
 
+    private static TPayload? TryDeserialize<TPayload>(Packet packet) where TPayload : class
+    {
+        try
+        {
+            return PacketSerializer.DeserializePayload<TPayload>(packet);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
             return;
         _disposed = true;
+        _connection.Dispatcher.AckReceived -= HandleAck;
+        _connection.Dispatcher.ChatPacketReceived -= HandleChatReceive;
+        _connection.Dispatcher.ErrorReceived -= HandleError;
         _connection.Disconnected -= HandleDisconnected;
         HandleDisconnected();
     }
