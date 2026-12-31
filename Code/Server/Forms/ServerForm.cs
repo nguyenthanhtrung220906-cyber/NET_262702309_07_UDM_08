@@ -9,6 +9,8 @@ namespace Chat.Server.Forms;
 
 public partial class ServerForm : Form
 {
+    private const int MaxLogLines = 200;
+
     private TcpServerService? _serverService;
     private bool _isClosingAfterStop;
 
@@ -25,6 +27,7 @@ public partial class ServerForm : Form
 
         ApplyServerState(ServerState.Stopped);
         UpdateStatisticsDisplay();
+        AppendLog("Server Manager đã sẵn sàng.");
     }
 
     private async void BtnStart_Click(object? sender, EventArgs e)
@@ -45,6 +48,7 @@ public partial class ServerForm : Form
             _serverService = new TcpServerService(config);
             AttachServerEvents(_serverService);
 
+            AppendLog($"Đang khởi động Server tại {config.BindAddress}:{config.Port} (tối đa {config.MaxConnections} kết nối)...");
             await _serverService.StartAsync();
         }
         catch (Exception ex)
@@ -52,6 +56,7 @@ public partial class ServerForm : Form
             DetachServerEvents();
             _serverService = null;
             ApplyServerState(ServerState.Stopped);
+            AppendLog($"[ERROR] Không thể khởi động Server: {ex.Message}");
             MessageBox.Show(
                 this,
                 $"Không thể khởi động Server: {ex.Message}",
@@ -84,10 +89,12 @@ public partial class ServerForm : Form
 
         try
         {
+            AppendLog("Đang dừng Server...");
             await _serverService.StopAsync();
         }
         catch (Exception ex)
         {
+            AppendLog($"[ERROR] Lỗi khi dừng Server: {ex.Message}");
             MessageBox.Show(
                 this,
                 $"Lỗi khi dừng Server: {ex.Message}",
@@ -129,7 +136,11 @@ public partial class ServerForm : Form
 
     private void ServerService_StateChanged(object? sender, ServerStateChangedEventArgs e)
     {
-        RunOnUiThread(() => ApplyServerState(e.NewState));
+        RunOnUiThread(() =>
+        {
+            ApplyServerState(e.NewState);
+            AppendLog($"Trạng thái Server: {e.OldState} -> {e.NewState}");
+        });
     }
 
     private void ServerService_ClientAccepted(object? sender, ClientConnectionEventArgs e)
@@ -143,6 +154,7 @@ public partial class ServerForm : Form
             int rowIndex = _dgvConnectedUsers.Rows.Add("—", "Chưa xác thực", endpoint, "Connected");
             _userRows[e.ConnectionId] = _dgvConnectedUsers.Rows[rowIndex];
             UpdateStatisticsDisplay();
+            AppendLog($"Client kết nối: {endpoint} ({e.ConnectionId:N})");
         });
     }
 
@@ -155,6 +167,8 @@ public partial class ServerForm : Form
                 _dgvConnectedUsers.Rows.Remove(row);
             }
             UpdateStatisticsDisplay();
+            string endpoint = e.RemoteEndPoint?.ToString() ?? "Unknown";
+            AppendLog($"Client ngắt kết nối: {endpoint} ({e.ConnectionId:N})");
         });
     }
 
@@ -164,6 +178,8 @@ public partial class ServerForm : Form
         {
             _errorCount++;
             UpdateStatisticsDisplay();
+            string endpoint = e.RemoteEndPoint?.ToString() ?? "Unknown";
+            AppendLog($"[WARN] Từ chối kết nối {endpoint}: {e.Reason}");
         });
     }
 
@@ -173,6 +189,8 @@ public partial class ServerForm : Form
         {
             _errorCount++;
             UpdateStatisticsDisplay();
+            string endpoint = e.RemoteEndPoint?.ToString() ?? "Unknown";
+            AppendLog($"[ERROR] Lỗi phiên {endpoint}: {e.Exception.Message}");
         });
     }
 
@@ -182,6 +200,7 @@ public partial class ServerForm : Form
         {
             _errorCount++;
             UpdateStatisticsDisplay();
+            AppendLog($"[ERROR] Lỗi AcceptLoop: {e.Exception.Message}");
         });
     }
 
@@ -203,6 +222,22 @@ public partial class ServerForm : Form
     {
         _lblOnlineValue.Text = _userRows.Count.ToString();
         _lblErrorsValue.Text = _errorCount.ToString();
+    }
+
+    private void AppendLog(string message)
+    {
+        if (IsDisposed)
+            return;
+
+        string timestamp = DateTime.Now.ToString("HH:mm:ss");
+        _lstLogs.Items.Add($"[{timestamp}] {message}");
+
+        while (_lstLogs.Items.Count > MaxLogLines)
+        {
+            _lstLogs.Items.RemoveAt(0);
+        }
+
+        _lstLogs.TopIndex = Math.Max(0, _lstLogs.Items.Count - 1);
     }
 
     private void ApplyServerState(ServerState state)
