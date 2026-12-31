@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Windows.Forms;
 using Chat.Server.Configuration;
 using Chat.Server.Networking;
@@ -11,6 +12,9 @@ public partial class ServerForm : Form
     private TcpServerService? _serverService;
     private bool _isClosingAfterStop;
 
+    private readonly Dictionary<Guid, DataGridViewRow> _userRows = new();
+    private int _errorCount;
+
     public ServerForm()
     {
         InitializeComponent();
@@ -20,6 +24,7 @@ public partial class ServerForm : Form
         FormClosing += ServerForm_FormClosing;
 
         ApplyServerState(ServerState.Stopped);
+        UpdateStatisticsDisplay();
     }
 
     private async void BtnStart_Click(object? sender, EventArgs e)
@@ -35,6 +40,7 @@ public partial class ServerForm : Form
             config.Validate();
 
             DetachServerEvents();
+            ResetMonitoringData();
 
             _serverService = new TcpServerService(config);
             AttachServerEvents(_serverService);
@@ -93,6 +99,7 @@ public partial class ServerForm : Form
         {
             DetachServerEvents();
             _serverService = null;
+            ClearConnectedUsers();
             ApplyServerState(ServerState.Stopped);
         }
     }
@@ -100,19 +107,102 @@ public partial class ServerForm : Form
     private void AttachServerEvents(TcpServerService service)
     {
         service.StateChanged += ServerService_StateChanged;
+        service.ClientAccepted += ServerService_ClientAccepted;
+        service.ClientDisconnected += ServerService_ClientDisconnected;
+        service.ClientRejected += ServerService_ClientRejected;
+        service.ClientFaulted += ServerService_ClientFaulted;
+        service.AcceptLoopFaulted += ServerService_AcceptLoopFaulted;
     }
 
     private void DetachServerEvents()
     {
-        if (_serverService is not null)
-        {
-            _serverService.StateChanged -= ServerService_StateChanged;
-        }
+        if (_serverService is null)
+            return;
+
+        _serverService.StateChanged -= ServerService_StateChanged;
+        _serverService.ClientAccepted -= ServerService_ClientAccepted;
+        _serverService.ClientDisconnected -= ServerService_ClientDisconnected;
+        _serverService.ClientRejected -= ServerService_ClientRejected;
+        _serverService.ClientFaulted -= ServerService_ClientFaulted;
+        _serverService.AcceptLoopFaulted -= ServerService_AcceptLoopFaulted;
     }
 
     private void ServerService_StateChanged(object? sender, ServerStateChangedEventArgs e)
     {
         RunOnUiThread(() => ApplyServerState(e.NewState));
+    }
+
+    private void ServerService_ClientAccepted(object? sender, ClientConnectionEventArgs e)
+    {
+        RunOnUiThread(() =>
+        {
+            if (_userRows.ContainsKey(e.ConnectionId))
+                return;
+
+            string endpoint = e.RemoteEndPoint?.ToString() ?? "Unknown";
+            int rowIndex = _dgvConnectedUsers.Rows.Add("—", "Chưa xác thực", endpoint, "Connected");
+            _userRows[e.ConnectionId] = _dgvConnectedUsers.Rows[rowIndex];
+            UpdateStatisticsDisplay();
+        });
+    }
+
+    private void ServerService_ClientDisconnected(object? sender, ClientConnectionEventArgs e)
+    {
+        RunOnUiThread(() =>
+        {
+            if (_userRows.Remove(e.ConnectionId, out DataGridViewRow? row))
+            {
+                _dgvConnectedUsers.Rows.Remove(row);
+            }
+            UpdateStatisticsDisplay();
+        });
+    }
+
+    private void ServerService_ClientRejected(object? sender, ClientRejectedEventArgs e)
+    {
+        RunOnUiThread(() =>
+        {
+            _errorCount++;
+            UpdateStatisticsDisplay();
+        });
+    }
+
+    private void ServerService_ClientFaulted(object? sender, ClientFaultedEventArgs e)
+    {
+        RunOnUiThread(() =>
+        {
+            _errorCount++;
+            UpdateStatisticsDisplay();
+        });
+    }
+
+    private void ServerService_AcceptLoopFaulted(object? sender, ServerFaultedEventArgs e)
+    {
+        RunOnUiThread(() =>
+        {
+            _errorCount++;
+            UpdateStatisticsDisplay();
+        });
+    }
+
+    private void ResetMonitoringData()
+    {
+        _errorCount = 0;
+        ClearConnectedUsers();
+        UpdateStatisticsDisplay();
+    }
+
+    private void ClearConnectedUsers()
+    {
+        _userRows.Clear();
+        _dgvConnectedUsers.Rows.Clear();
+        UpdateStatisticsDisplay();
+    }
+
+    private void UpdateStatisticsDisplay()
+    {
+        _lblOnlineValue.Text = _userRows.Count.ToString();
+        _lblErrorsValue.Text = _errorCount.ToString();
     }
 
     private void ApplyServerState(ServerState state)
