@@ -9,14 +9,13 @@ using Chat.Shared.Serialization;
 
 namespace Chat.Server.Handlers;
 
-// Kết quả gửi tin
 public enum MessageDeliveryResult
 {
-    Delivered,          // Đã ghi frame tới người nhận
-    Rejected,           // Bị từ chối (người nhận offline, nội dung lỗi,...)
-    StorageFailed,      // Không lưu được vào MessageStore
-    DeliveryUncertain,  // Không xác định được kết quả ghi frame
-    Cancelled           // Server đang dừng
+    Delivered,
+    Rejected,
+    StorageFailed,
+    DeliveryUncertain,
+    Cancelled
 }
 
 public sealed class ChatHandler
@@ -39,7 +38,6 @@ public sealed class ChatHandler
 
     public MessageStore MessageStore => _messageStore;
 
-    // Xử lý packet CHAT_SEND
     public async Task HandleAsync(
         ClientSession session,
         Packet packet,
@@ -99,7 +97,6 @@ public sealed class ChatHandler
             cancellationToken);
     }
 
-    // Tạo ChatMessage do Server cấp MessageId và Sequence
     public ChatMessage CreateMessage(
         ClientSession sender,
         Guid receiverId,
@@ -137,7 +134,6 @@ public sealed class ChatHandler
         };
     }
 
-    // Dùng chung cho Chat, Reply, Forward
     public async Task<MessageDeliveryResult> SendAndRouteAsync(
         ClientSession sender,
         Guid? requestId,
@@ -195,7 +191,6 @@ public sealed class ChatHandler
             return MessageDeliveryResult.Rejected;
         }
 
-        // Lưu tin vào kho
         if (!_messageStore.TryAdd(message))
         {
             await SendErrorAsync(
@@ -208,7 +203,6 @@ public sealed class ChatHandler
             return MessageDeliveryResult.StorageFailed;
         }
 
-        // Giữ bản ghi trong lúc chuyển tin
         if (!_messageStore.TryAcquire(
                 message.MessageId,
                 out MessageStore.MessageLease? lease)
@@ -236,7 +230,6 @@ public sealed class ChatHandler
 
             try
             {
-                // Gửi cho người nhận
                 await recipient.SendPacketAsync(
                     receivePacket,
                     cancellationToken);
@@ -248,15 +241,26 @@ public sealed class ChatHandler
             }
             catch
             {
-                // Không biết frame đã được ghi xong chưa
-                // Không tự gửi lại tin
-                await SendErrorAsync(
-                    sender,
-                    ErrorCodes.DeliveryUncertain,
-                    "Không xác định được kết quả gửi tin nhắn đến người nhận.",
-                    requestId,
-                    cancellationToken);
+                // Đóng phiên recipient vì stream có thể bị lỗi khung
+                recipient.Close();
 
+                // Gửi DELIVERY_UNCERTAIN về sender
+                // Không để lỗi gửi làm ném exception
+                try
+                {
+                    await SendErrorAsync(
+                        sender,
+                        ErrorCodes.DeliveryUncertain,
+                        "Không xác định được kết quả gửi tin nhắn đến người nhận.",
+                        requestId,
+                        cancellationToken);
+                }
+                catch
+                {
+                    // Sender cũng có thể đã ngắt kết nối
+                }
+
+                // Không tự gửi lại tin
                 return MessageDeliveryResult.DeliveryUncertain;
             }
 
@@ -290,7 +294,6 @@ public sealed class ChatHandler
         }
     }
 
-    // Kiểm tra trước khi gửi
     private bool TryPrepare(
         ClientSession sender,
         Guid receiverId,

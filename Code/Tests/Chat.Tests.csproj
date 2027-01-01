@@ -18,5 +18,12 @@
   <ItemGroup>
     <ProjectReference Include="..\Shared\Chat.Shared.csproj" />
   </ItemGroup>
+	<ItemGroup>
+		<Compile Include="..\Server\Sessions\ClientSession.cs" Link="LinkedServer\Sessions\ClientSession.cs" />
+		<Compile Include="..\Server\Sessions\SessionManager.cs" Link="LinkedServer\Sessions\SessionManager.cs" />
+		<Compile Include="..\Server\Networking\MessageDispatcher.cs" Link="LinkedServer\Networking\MessageDispatcher.cs" />
+		<Compile Include="..\Server\Storage\MessageStore.cs" Link="LinkedServer\Storage\MessageStore.cs" />
+		<Compile Include="..\Server\Handlers\ChatHandler.cs" Link="LinkedServer\Handlers\ChatHandler.cs" />
+	</ItemGroup>
 
 </Project>
