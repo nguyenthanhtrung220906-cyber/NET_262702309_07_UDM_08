@@ -18,7 +18,7 @@ public partial class LoginForm : Form
     private CancellationTokenSource? _loginCts;
     private bool _isLoginInProgress;
     private bool _closeRequested;
-    private Packet? _lastErrorPacket;
+    private volatile Packet? _lastErrorPacket;
 
     public UserInfo? AuthenticatedUser { get; private set; }
 
@@ -48,7 +48,10 @@ public partial class LoginForm : Form
 
         FormClosed += async (_, _) =>
         {
-            await DisposeConnectionServiceAsync();
+            if (DialogResult != DialogResult.OK || AuthenticatedUser == null)
+            {
+                await DisposeConnectionServiceAsync();
+            }
         };
     }
 
@@ -69,7 +72,8 @@ public partial class LoginForm : Form
 
         if (username.Length < ProtocolConstants.MinUsernameLength)
         {
-            ShowStatus("Username phải có ít nhất 3 ký tự.");
+            ShowStatus(
+                $"Username phải có ít nhất {ProtocolConstants.MinUsernameLength} ký tự.");
             txtUsername.Focus();
             return;
         }
@@ -83,7 +87,8 @@ public partial class LoginForm : Form
 
         if (password.Length < ProtocolConstants.MinPasswordLength)
         {
-            ShowStatus("Mật khẩu phải có ít nhất 8 ký tự.");
+            ShowStatus(
+                $"Mật khẩu phải có ít nhất {ProtocolConstants.MinPasswordLength} ký tự.");
             txtPassword.Focus();
             return;
         }
@@ -98,7 +103,6 @@ public partial class LoginForm : Form
         {
             _connectionService = new ClientConnectionService();
             _connectionService.Dispatcher.ErrorReceived += OnErrorReceived;
-
             string configPath = Path.Combine(
                 AppContext.BaseDirectory,
                 "client.config.json");
@@ -141,6 +145,7 @@ public partial class LoginForm : Form
             HandleAuthenticationSuccess();
         }
         catch (OperationCanceledException)
+            when (cancellationToken.IsCancellationRequested)
         {
             await DisposeConnectionServiceAsync();
 
@@ -176,7 +181,10 @@ public partial class LoginForm : Form
             _loginCts?.Dispose();
             _loginCts = null;
 
-            SetLoginInProgress(false);
+            if (!IsDisposed)
+            {
+                SetLoginInProgress(false);
+            }
 
             if (_closeRequested && !IsDisposed)
             {
@@ -221,9 +229,16 @@ public partial class LoginForm : Form
     {
         txtPassword.Clear();
 
+        if (_connectionService != null)
+        {
+            _connectionService.Dispatcher.ErrorReceived -= OnErrorReceived;
+        }
+
         ShowStatus(ProfileRequired
             ? "Đăng nhập thành công. Vui lòng thiết lập hồ sơ."
             : "Đăng nhập thành công.");
+
+        DialogResult = DialogResult.OK;
     }
 
     private void ShowStatus(string message)
