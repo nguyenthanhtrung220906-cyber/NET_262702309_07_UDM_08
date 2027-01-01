@@ -72,7 +72,8 @@ partial class LoginForm
         txtUsername.Location = new System.Drawing.Point(75, 183);
         txtUsername.Size = new System.Drawing.Size(350, 30);
         txtUsername.PlaceholderText = "Nhập username";
-        txtUsername.MaxLength = 50;
+        txtUsername.MaxLength =
+            Chat.Shared.Protocol.ProtocolConstants.MaxUsernameLength;
         txtUsername.TabIndex = 0;
 
         // Password
@@ -81,12 +82,13 @@ partial class LoginForm
             "Segoe UI", 10F, System.Drawing.FontStyle.Bold);
         lblPassword.Location = new System.Drawing.Point(75, 235);
         lblPassword.Text = "Mật khẩu";
-
         txtPassword.Font = new System.Drawing.Font("Segoe UI", 10F);
         txtPassword.Location = new System.Drawing.Point(75, 263);
         txtPassword.Size = new System.Drawing.Size(350, 30);
         txtPassword.UseSystemPasswordChar = true;
         txtPassword.PlaceholderText = "Nhập mật khẩu";
+        txtPassword.MaxLength =
+            Chat.Shared.Protocol.ProtocolConstants.MaxPasswordLength;
         txtPassword.TabIndex = 1;
 
         // Login button
@@ -107,7 +109,6 @@ partial class LoginForm
         btnCancel.Size = new System.Drawing.Size(165, 42);
         btnCancel.Font = new System.Drawing.Font("Segoe UI", 10F);
         btnCancel.Text = "Hủy";
-        btnCancel.DialogResult = DialogResult.Cancel;
         btnCancel.TabIndex = 3;
 
         // Connection status
@@ -115,6 +116,7 @@ partial class LoginForm
         lblStatus.Font = new System.Drawing.Font("Segoe UI", 9F);
         lblStatus.ForeColor = System.Drawing.Color.Gray;
         lblStatus.Location = new System.Drawing.Point(75, 380);
+        lblStatus.MaximumSize = new System.Drawing.Size(350, 0);
         lblStatus.Text = "Trạng thái kết nối: Chưa kết nối";
 
         Controls.AddRange(new Control[]
@@ -126,7 +128,7 @@ partial class LoginForm
         });
 
         AcceptButton = btnLogin;
-        CancelButton = btnCancel;
+        CancelButton = null;
 
         ResumeLayout(false);
         PerformLayout();

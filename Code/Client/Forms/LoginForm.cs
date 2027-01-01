@@ -1,10 +1,31 @@
 using System;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
+using Chat.Client.Configuration;
+using Chat.Client.Networking;
+using Chat.Shared.Models;
+using Chat.Shared.Protocol;
+using Chat.Shared.Protocol.DTOs;
+using Chat.Shared.Serialization;
 
 namespace Chat.Client.Forms;
 
 public partial class LoginForm : Form
 {
+    private ClientConnectionService? _connectionService;
+    private CancellationTokenSource? _loginCts;
+    private bool _isLoginInProgress;
+    private bool _closeRequested;
+    private Packet? _lastErrorPacket;
+
+    public UserInfo? AuthenticatedUser { get; private set; }
+
+    public bool ProfileRequired { get; private set; }
+
+    public ClientConnectionService? ConnectionService => _connectionService;
+
     public LoginForm()
     {
         InitializeComponent();
@@ -14,14 +35,31 @@ public partial class LoginForm : Form
 
         lblStatus.Text = "Trạng thái kết nối: Chưa kết nối";
         SetLoginInProgress(false);
+
+        FormClosing += (_, e) =>
+        {
+            if (_isLoginInProgress)
+            {
+                e.Cancel = true;
+                _closeRequested = true;
+                _loginCts?.Cancel();
+            }
+        };
+
+        FormClosed += async (_, _) =>
+        {
+            await DisposeConnectionServiceAsync();
+        };
     }
 
-    private void BtnLogin_Click(object? sender, EventArgs e)
+    private async void BtnLogin_Click(object? sender, EventArgs e)
     {
+        if (_isLoginInProgress)
+            return;
+
         string username = txtUsername.Text.Trim();
         string password = txtPassword.Text;
 
-        // Kiểm tra username
         if (string.IsNullOrWhiteSpace(username))
         {
             ShowStatus("Vui lòng nhập username.");
@@ -29,7 +67,13 @@ public partial class LoginForm : Form
             return;
         }
 
-        // Kiểm tra mật khẩu
+        if (username.Length < ProtocolConstants.MinUsernameLength)
+        {
+            ShowStatus("Username phải có ít nhất 3 ký tự.");
+            txtUsername.Focus();
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(password))
         {
             ShowStatus("Vui lòng nhập mật khẩu.");
@@ -37,36 +81,135 @@ public partial class LoginForm : Form
             return;
         }
 
-        // TV3 chưa triển khai ClientConnectionService.
-        // Chưa thể gửi yêu cầu đăng nhập đến Server.
-        ShowStatus("Chưa thể đăng nhập: dịch vụ kết nối chưa sẵn sàng.");
+        if (password.Length < ProtocolConstants.MinPasswordLength)
+        {
+            ShowStatus("Mật khẩu phải có ít nhất 8 ký tự.");
+            txtPassword.Focus();
+            return;
+        }
+
+        _loginCts = new CancellationTokenSource();
+        CancellationToken cancellationToken = _loginCts.Token;
+
+        SetLoginInProgress(true);
+        _lastErrorPacket = null;
+
+        try
+        {
+            _connectionService = new ClientConnectionService();
+            _connectionService.Dispatcher.ErrorReceived += OnErrorReceived;
+
+            string configPath = Path.Combine(
+                AppContext.BaseDirectory,
+                "client.config.json");
+
+            ClientConfig config = File.Exists(configPath)
+                ? ClientConfig.LoadFromFile(configPath)
+                : new ClientConfig();
+
+            ShowStatus("Đang kết nối đến máy chủ...");
+
+            await _connectionService.ConnectAsync(
+                config,
+                cancellationToken);
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            ShowStatus("Đang xác thực tài khoản...");
+
+            Packet response = await _connectionService.LoginAsync(
+                new LoginRequest
+                {
+                    Username = username,
+                    Password = password
+                },
+                ProtocolConstants.LoginTimeout,
+                cancellationToken);
+
+            LoginOkResponse? loginResult =
+                PacketSerializer.DeserializePayload<LoginOkResponse>(response);
+
+            if (loginResult?.User == null)
+            {
+                throw new InvalidOperationException(
+                    "Máy chủ trả về dữ liệu đăng nhập không hợp lệ.");
+            }
+
+            AuthenticatedUser = loginResult.User;
+            ProfileRequired = loginResult.ProfileRequired;
+
+            HandleAuthenticationSuccess();
+        }
+        catch (OperationCanceledException)
+        {
+            await DisposeConnectionServiceAsync();
+
+            ShowStatus("Đã hủy thao tác đăng nhập.");
+        }
+        catch (Exception ex)
+        {
+            string errorMessage = ex.Message;
+
+            if (_lastErrorPacket != null)
+            {
+                try
+                {
+                    ErrorPayload? error =
+                        PacketSerializer.DeserializePayload<ErrorPayload>(
+                            _lastErrorPacket);
+
+                    if (!string.IsNullOrWhiteSpace(error?.Message))
+                        errorMessage = error.Message;
+                }
+                catch
+                {
+                    // Giữ thông báo lỗi mặc định nếu payload không hợp lệ.
+                }
+            }
+
+            await DisposeConnectionServiceAsync();
+
+            HandleAuthenticationError(errorMessage);
+        }
+        finally
+        {
+            _loginCts?.Dispose();
+            _loginCts = null;
+
+            SetLoginInProgress(false);
+
+            if (_closeRequested && !IsDisposed)
+            {
+                BeginInvoke(new Action(Close));
+            }
+        }
     }
 
-    /// <summary>
-    /// Khóa hoặc mở nút đăng nhập trong quá trình gửi yêu cầu.
-    /// TV4 sẽ gọi phương thức này khi tích hợp dịch vụ của TV3.
-    /// </summary>
+    private void OnErrorReceived(Packet packet)
+    {
+        _lastErrorPacket = packet;
+    }
+
     private void SetLoginInProgress(bool isInProgress)
     {
+        _isLoginInProgress = isInProgress;
+
         btnLogin.Enabled = !isInProgress;
-        btnCancel.Enabled = !isInProgress;
+        btnCancel.Enabled = true;
 
         txtUsername.Enabled = !isInProgress;
         txtPassword.Enabled = !isInProgress;
 
         if (isInProgress)
-        {
             ShowStatus("Đang xử lý yêu cầu đăng nhập...");
-        }
     }
 
-    /// <summary>
-    /// Hiển thị lỗi xác thực hoặc lỗi đăng nhập từ Server.
-    /// </summary>
     private void HandleAuthenticationError(string errorMessage)
     {
+        AuthenticatedUser = null;
+        ProfileRequired = false;
         txtPassword.Clear();
-        SetLoginInProgress(false);
+
         ShowStatus(string.IsNullOrWhiteSpace(errorMessage)
             ? "Đăng nhập thất bại."
             : errorMessage);
@@ -74,14 +217,13 @@ public partial class LoginForm : Form
         txtPassword.Focus();
     }
 
-    /// <summary>
-    /// Xử lý giao diện khi nhận được kết quả xác thực thành công.
-    /// </summary>
     private void HandleAuthenticationSuccess()
     {
         txtPassword.Clear();
-        SetLoginInProgress(false);
-        ShowStatus("Đăng nhập thành công.");
+
+        ShowStatus(ProfileRequired
+            ? "Đăng nhập thành công. Vui lòng thiết lập hồ sơ."
+            : "Đăng nhập thành công.");
     }
 
     private void ShowStatus(string message)
@@ -89,8 +231,28 @@ public partial class LoginForm : Form
         lblStatus.Text = message;
     }
 
+    private async Task DisposeConnectionServiceAsync()
+    {
+        if (_connectionService == null)
+            return;
+
+        ClientConnectionService service = _connectionService;
+        _connectionService = null;
+
+        service.Dispatcher.ErrorReceived -= OnErrorReceived;
+
+        await service.DisposeAsync();
+    }
+
     private void BtnCancel_Click(object? sender, EventArgs e)
     {
+        if (_isLoginInProgress)
+        {
+            _loginCts?.Cancel();
+            ShowStatus("Đang hủy thao tác đăng nhập...");
+            return;
+        }
+
         Close();
     }
 }
