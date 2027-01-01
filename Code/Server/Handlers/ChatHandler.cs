@@ -14,6 +14,7 @@ public enum MessageDeliveryResult
     Delivered,
     Rejected,
     StorageFailed,
+    ServerBusy,
     DeliveryUncertain,
     Cancelled
 }
@@ -193,14 +194,15 @@ public sealed class ChatHandler
 
         if (!_messageStore.TryAdd(message))
         {
+            // Kho đầy và toàn bộ bản ghi đang bị giữ
             await SendErrorAsync(
                 sender,
-                ErrorCodes.StorageError,
-                "Không thể lưu tin nhắn.",
+                ErrorCodes.ServerBusy,
+                "Server đang bận, vui lòng thử lại sau.",
                 requestId,
                 cancellationToken);
 
-            return MessageDeliveryResult.StorageFailed;
+            return MessageDeliveryResult.ServerBusy;
         }
 
         if (!_messageStore.TryAcquire(
@@ -446,6 +448,9 @@ public sealed class ChatHandler
 
             ErrorCodes.UserOffline =>
                 "Người nhận đang offline.",
+
+            ErrorCodes.ServerBusy =>
+                "Server đang bận, vui lòng thử lại sau.",
 
             ErrorCodes.StorageError =>
                 "Không thể lưu tin nhắn.",

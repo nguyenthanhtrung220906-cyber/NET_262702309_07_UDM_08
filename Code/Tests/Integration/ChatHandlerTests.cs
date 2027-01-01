@@ -286,6 +286,73 @@ public sealed class ChatHandlerTests
                 message.MessageId));
     }
 
+    [TestMethod]
+    public async Task SendAndRouteAsync_WhenMessageStoreFullAndPinned_ReturnsServerBusy()
+    {
+        ReadySession sender =
+            await CreateReadySessionAsync(
+                "Sender",
+                "111111",
+                1);
+
+        ReadySession recipient =
+            await CreateReadySessionAsync(
+                "Recipient",
+                "222222",
+                2);
+
+        // Kho chỉ chứa 1 tin
+        var smallStore = new MessageStore(capacity: 1);
+        var handler = new ChatHandler(
+            _sessionManager,
+            smallStore);
+
+        // Tin đầu tiên được giữ lease
+        ChatMessage heldMessage = handler.CreateMessage(
+            sender.Session,
+            recipient.UserId,
+            "held");
+
+        Assert.IsTrue(smallStore.TryAdd(heldMessage));
+
+        Assert.IsTrue(
+            smallStore.TryAcquire(
+                heldMessage.MessageId,
+                out MessageStore.MessageLease? lease));
+
+        Assert.IsNotNull(lease);
+
+        try
+        {
+            ChatMessage newMessage = handler.CreateMessage(
+                sender.Session,
+                recipient.UserId,
+                "new");
+
+            Guid requestId = Guid.NewGuid();
+
+            MessageDeliveryResult result =
+                await handler.SendAndRouteAsync(
+                    sender.Session,
+                    requestId,
+                    newMessage,
+                    CancellationToken.None);
+
+            Assert.AreEqual(
+                MessageDeliveryResult.ServerBusy,
+                result);
+
+            await ReadErrorAsync(
+                sender.Peer.ClientSide,
+                requestId,
+                ErrorCodes.ServerBusy);
+        }
+        finally
+        {
+            lease!.Dispose();
+        }
+    }
+
     private async Task AssertContentErrorAsync(
         string content,
         string expectedCode)
@@ -431,7 +498,7 @@ public sealed class ChatHandlerTests
             var clientSide = new TcpClient();
 
             Task<TcpClient> acceptTask =
-                listener.AcceptTcpClientAsync().AsTask();
+                listener.AcceptTcpClientAsync();
 
             await clientSide.ConnectAsync(
                 IPAddress.Loopback,
