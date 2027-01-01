@@ -1,6 +1,10 @@
+using Chat.Shared.Protocol;
+
 namespace Chat.Client.State;
 
-// TODO: Implement according to UDM_08 specification and assigned task.
 public class PendingMessage
 {
+    public Guid RequestId { get; init; }
+    public TaskCompletionSource<Packet> Completion { get; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 }

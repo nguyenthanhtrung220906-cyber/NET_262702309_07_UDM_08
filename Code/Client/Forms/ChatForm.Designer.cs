@@ -15,6 +15,13 @@ partial class ChatForm
     private TextBox _uidInput = null!;
     private Button _searchButton = null!;
     private Panel _searchResultPanel = null!;
+    private TableLayoutPanel _resultCard = null!;
+    private PictureBox _resultAvatar = null!;
+    private Label _resultName = null!;
+    private Label _resultUid = null!;
+    private Label _resultPresence = null!;
+    private Button _openResult = null!;
+    private Label _searchNotice = null!;
     private Label _contactsTitle = null!;
     private Panel _contactsPanel = null!;
     private Label _noContacts = null!;
@@ -23,6 +30,7 @@ partial class ChatForm
     private Label _contactName = null!;
     private Label _contactDetails = null!;
     private Panel _messagesPanel = null!;
+    private FlowLayoutPanel _history = null!;
     private Label _emptyConversation = null!;
     private TableLayoutPanel _sessionLayout = null!;
     private Label _connectionStatus = null!;
@@ -48,6 +56,13 @@ partial class ChatForm
         _uidInput = new TextBox();
         _searchButton = new Button();
         _searchResultPanel = new Panel();
+        _resultCard = new TableLayoutPanel();
+        _resultAvatar = new PictureBox();
+        _resultName = new Label();
+        _resultUid = new Label();
+        _resultPresence = new Label();
+        _openResult = new Button();
+        _searchNotice = new Label();
         _contactsTitle = new Label();
         _contactsPanel = new Panel();
         _noContacts = new Label();
@@ -56,6 +71,7 @@ partial class ChatForm
         _contactName = new Label();
         _contactDetails = new Label();
         _messagesPanel = new Panel();
+        _history = new FlowLayoutPanel();
         _emptyConversation = new Label();
         _sessionLayout = new TableLayoutPanel();
         _connectionStatus = new Label();
@@ -75,6 +91,8 @@ partial class ChatForm
         _profileLayout.SuspendLayout();
         _searchLayout.SuspendLayout();
         _searchResultPanel.SuspendLayout();
+        _resultCard.SuspendLayout();
+        ((System.ComponentModel.ISupportInitialize)_resultAvatar).BeginInit();
         _contactsPanel.SuspendLayout();
         _contactHeader.SuspendLayout();
         _messagesPanel.SuspendLayout();
@@ -211,6 +229,9 @@ partial class ChatForm
         _uidInput.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         _uidInput.BorderStyle = BorderStyle.FixedSingle;
         _uidInput.Enabled = false;
+        _uidInput.AccessibleDescription = "Đúng 6 chữ số. Enter để tìm, Esc để xóa.";
+        _uidInput.KeyDown += UidInputKeyDown;
+        _uidInput.TextChanged += UidInputChanged;
         _uidInput.Margin = new Padding(0, 0, 10, 0);
         _uidInput.PlaceholderText = "Nhập UID 6 chữ số";
         _uidInput.Name = "_uidInput";
@@ -230,15 +251,93 @@ partial class ChatForm
         _searchButton.UseVisualStyleBackColor = false;
         _searchButton.Name = "_searchButton";
         _searchButton.TabIndex = 1;
+        _searchButton.Click += SearchUid;
 
         // _searchResultPanel
         _searchResultPanel.Dock = DockStyle.Fill;
-        _searchResultPanel.Margin = new Padding(0);
+        _searchResultPanel.Margin = new Padding(10, 0, 10, 6);
         _searchResultPanel.BackColor = Color.FromArgb(239, 242, 255);
-        _searchResultPanel.Size = new Size(301, 72);
+        _searchResultPanel.Size = new Size(281, 92);
         _searchResultPanel.Visible = false;
         _searchResultPanel.Name = "_searchResultPanel";
+        _searchResultPanel.AccessibleName = "Kết quả tìm UID";
         _searchResultPanel.TabIndex = 2;
+        _searchResultPanel.Controls.Add(_resultCard);
+        _searchResultPanel.Controls.Add(_searchNotice);
+
+        // Hồ sơ công khai và nút Chat
+        _resultCard.Name = "_resultCard";
+        _resultCard.Dock = DockStyle.Fill;
+        _resultCard.Padding = new Padding(10, 7, 10, 7);
+        _resultCard.ColumnCount = 3;
+        _resultCard.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 54F));
+        _resultCard.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        _resultCard.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64F));
+        _resultCard.RowCount = 3;
+        _resultCard.RowStyles.Add(new RowStyle(SizeType.Percent, 36F));
+        _resultCard.RowStyles.Add(new RowStyle(SizeType.Percent, 32F));
+        _resultCard.RowStyles.Add(new RowStyle(SizeType.Percent, 32F));
+        _resultCard.Controls.Add(_resultAvatar, 0, 0);
+        _resultCard.SetRowSpan(_resultAvatar, 3);
+        _resultCard.Controls.Add(_resultName, 1, 0);
+        _resultCard.Controls.Add(_resultUid, 1, 1);
+        _resultCard.Controls.Add(_resultPresence, 1, 2);
+        _resultCard.Controls.Add(_openResult, 2, 0);
+        _resultCard.SetRowSpan(_openResult, 3);
+
+        _resultAvatar.Name = "_resultAvatar";
+        _resultAvatar.Dock = DockStyle.Fill;
+        _resultAvatar.Margin = new Padding(0, 0, 10, 0);
+        _resultAvatar.SizeMode = PictureBoxSizeMode.Zoom;
+        _resultAvatar.TabStop = false;
+
+        _resultName.Name = "_resultName";
+        _resultName.Font = new Font("Segoe UI", 10.5F, FontStyle.Bold);
+        _resultName.ForeColor = Color.FromArgb(30, 40, 68);
+        _resultName.UseMnemonic = false;
+        _resultName.Dock = DockStyle.Fill;
+        _resultName.Margin = new Padding(0, 0, 4, 0);
+        _resultName.AutoEllipsis = true;
+        _resultName.TextAlign = ContentAlignment.MiddleLeft;
+
+        _resultUid.Name = "_resultUid";
+        _resultUid.ForeColor = Color.FromArgb(80, 95, 118);
+        _resultUid.UseMnemonic = false;
+        _resultUid.Dock = DockStyle.Fill;
+        _resultUid.Margin = new Padding(0, 0, 4, 0);
+        _resultUid.AutoEllipsis = true;
+        _resultUid.TextAlign = ContentAlignment.MiddleLeft;
+
+        _resultPresence.Name = "_resultPresence";
+        _resultPresence.Font = new Font("Segoe UI", 9.5F);
+        _resultPresence.UseMnemonic = false;
+        _resultPresence.Dock = DockStyle.Fill;
+        _resultPresence.Margin = new Padding(0, 0, 4, 0);
+        _resultPresence.AutoEllipsis = true;
+        _resultPresence.TextAlign = ContentAlignment.MiddleLeft;
+
+        _openResult.Name = "_openResult";
+        _openResult.AccessibleName = "Mở cuộc trò chuyện";
+        _openResult.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        _openResult.Margin = Padding.Empty;
+        _openResult.Height = 36;
+        _openResult.Text = "Chat";
+        _openResult.Cursor = Cursors.Hand;
+        _openResult.BackColor = Color.FromArgb(64, 70, 180);
+        _openResult.ForeColor = Color.White;
+        _openResult.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+        _openResult.FlatStyle = FlatStyle.Flat;
+        _openResult.FlatAppearance.BorderSize = 0;
+        _openResult.UseVisualStyleBackColor = false;
+        _openResult.Click += OpenSearchResult;
+
+        _searchNotice.Name = "_searchNotice";
+        _searchNotice.Dock = DockStyle.Fill;
+        _searchNotice.Padding = new Padding(10, 0, 10, 0);
+        _searchNotice.TextAlign = ContentAlignment.MiddleLeft;
+        _searchNotice.Font = new Font("Segoe UI", 9.5F);
+        _searchNotice.UseMnemonic = false;
+        _searchNotice.Visible = false;
 
         // _contactsTitle
         _contactsTitle.Dock = DockStyle.Fill;
@@ -327,11 +426,22 @@ partial class ChatForm
         _messagesPanel.Dock = DockStyle.Fill;
         _messagesPanel.Margin = new Padding(0);
         _messagesPanel.AccessibleName = "Nội dung cuộc trò chuyện";
-        _messagesPanel.AutoScroll = true;
+        _messagesPanel.AutoScroll = false;
         _messagesPanel.Padding = new Padding(20, 12, 20, 12);
         _messagesPanel.Name = "_messagesPanel";
         _messagesPanel.TabIndex = 1;
         _messagesPanel.Controls.Add(_emptyConversation);
+        _messagesPanel.Controls.Add(_history);
+
+        // Một hàng mỗi tin nhắn. Hàng tự đo lại chiều cao khi cửa sổ đổi kích thước.
+        _history.Name = "conversationHistory";
+        _history.AccessibleName = "Lịch sử trò chuyện";
+        _history.Dock = DockStyle.Fill;
+        _history.FlowDirection = FlowDirection.TopDown;
+        _history.WrapContents = false;
+        _history.AutoScroll = true;
+        _history.Visible = false;
+        _history.TabIndex = 1;
 
         // _emptyConversation
         _emptyConversation.Dock = DockStyle.Fill;
@@ -420,11 +530,14 @@ partial class ChatForm
         _messageInput.Margin = new Padding(0, 0, 12, 0);
         _messageInput.AccessibleName = "Nội dung tin nhắn";
         _messageInput.AcceptsReturn = true;
+        _messageInput.WordWrap = true;
+        _messageInput.AccessibleDescription = "Enter để gửi, Shift + Enter để xuống dòng";
+        _messageInput.KeyDown += MessageInputKeyDown;
         _messageInput.BorderStyle = BorderStyle.FixedSingle;
         _messageInput.Enabled = false;
         _messageInput.Font = new Font("Segoe UI", 11F);
         _messageInput.Multiline = true;
-        _messageInput.PlaceholderText = "Nhập tin nhắn…";
+        _messageInput.PlaceholderText = "Nhập tin nhắn…  (Shift + Enter để xuống dòng)";
         _messageInput.ScrollBars = ScrollBars.Vertical;
         _messageInput.Name = "_messageInput";
         _messageInput.TabIndex = 0;
@@ -504,6 +617,8 @@ partial class ChatForm
         _messagesPanel.ResumeLayout(false);
         _contactHeader.ResumeLayout(false);
         _contactsPanel.ResumeLayout(false);
+        ((System.ComponentModel.ISupportInitialize)_resultAvatar).EndInit();
+        _resultCard.ResumeLayout(false);
         _searchResultPanel.ResumeLayout(false);
         _searchLayout.ResumeLayout(false);
         _searchLayout.PerformLayout();

@@ -125,6 +125,75 @@ public sealed class AccountStore
     }
 
     /// <summary>
+    /// Completes a user's profile and persists the changes.
+    /// </summary>
+    public ProfileUpdateStatus TryCompleteProfile(
+        Guid userId,
+        string? displayName,
+        int avatarId,
+        out AccountRecord? updatedAccount)
+    {
+        updatedAccount = null;
+
+        lock (_lock)
+        {
+            if (!_byUserId.TryGetValue(userId, out var existing))
+                return ProfileUpdateStatus.UserNotFound;
+
+            if (existing.ProfileCompleted)
+                return ProfileUpdateStatus.AlreadyCompleted;
+
+            string normalizedName = (displayName ?? string.Empty)
+                .Trim()
+                .Normalize(NormalizationForm.FormC);
+
+            if (normalizedName.Length <
+                    ProtocolConstants.MinDisplayNameLength ||
+                normalizedName.Length >
+                    ProtocolConstants.MaxDisplayNameLength ||
+                normalizedName.Any(char.IsControl))
+            {
+                return ProfileUpdateStatus.InvalidName;
+            }
+
+            if (avatarId < ProtocolConstants.MinAvatarId ||
+                avatarId > ProtocolConstants.MaxAvatarId)
+            {
+                return ProfileUpdateStatus.InvalidAvatar;
+            }
+
+            List<AccountRecord> updatedAccounts =
+                _accounts.Select(Clone).ToList();
+
+            AccountRecord account = updatedAccounts.First(
+                item => item.UserId == userId);
+
+            account.DisplayName = normalizedName;
+            account.AvatarId = avatarId;
+            account.ProfileCompleted = true;
+
+            try
+            {
+                SaveToFile(updatedAccounts);
+            }
+            catch (IOException)
+            {
+                return ProfileUpdateStatus.StorageError;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return ProfileUpdateStatus.StorageError;
+            }
+
+            ReplaceAccounts(updatedAccounts);
+
+            updatedAccount = Clone(_byUserId[userId]);
+
+            return ProfileUpdateStatus.Success;
+        }
+    }
+
+    /// <summary>
     /// Saves the current account data safely.
     /// </summary>
     public void Save()
@@ -149,12 +218,12 @@ public sealed class AccountStore
 
         string json = File.ReadAllText(_filePath);
 
-        List<AccountRecord>? loaded =
-            JsonSerializer.Deserialize<List<AccountRecord>>(
-                json,
-                JsonOptions);
+       List<AccountRecord>? loaded =
+    JsonSerializer.Deserialize<List<AccountRecord>>(
+        json,
+        JsonOptions);
 
-        if (loaded is null)
+if (loaded is null)
         {
             throw new InvalidDataException(
                 "Account data file is invalid or empty.");
@@ -302,54 +371,117 @@ public sealed class AccountStore
         if (string.IsNullOrEmpty(account.Username) ||
             account.Username.Length < ProtocolConstants.MinUsernameLength ||
             account.Username.Length > ProtocolConstants.MaxUsernameLength ||
+
             !account.Username.All(c =>
+
                 c is >= 'a' and <= 'z' ||
+
                 c is >= 'A' and <= 'Z' ||
+
                 c is >= '0' and <= '9' ||
+
                 c == '_'))
+
         {
+
             throw new InvalidDataException("Invalid username.");
+
         }
 
         if (account.PasswordSalt is null ||
+
             account.PasswordSalt.Length != 16 ||
+
             account.PasswordHash is null ||
+
             account.PasswordHash.Length != 32 ||
+
             account.PasswordIterations != 600_000)
+
         {
+
             throw new InvalidDataException("Invalid password data.");
+
         }
 
         if (account.AvatarId < ProtocolConstants.MinAvatarId ||
+
             account.AvatarId > ProtocolConstants.MaxAvatarId)
+
         {
+
             throw new InvalidDataException("Invalid AvatarId.");
+
         }
 
         if (string.IsNullOrWhiteSpace(account.DisplayName) ||
-            account.DisplayName.Length <
-                ProtocolConstants.MinDisplayNameLength ||
-                account.DisplayName.Length >
-                ProtocolConstants.MaxDisplayNameLength ||
+
+            account.DisplayName.Length < ProtocolConstants.MinDisplayNameLength ||
+
+            account.DisplayName.Length > ProtocolConstants.MaxDisplayNameLength ||
+
             account.DisplayName.Any(char.IsControl))
+
         {
+
             throw new InvalidDataException("Invalid display name.");
+
         }
+
     }
 
     private static AccountRecord Clone(AccountRecord account)
+
     {
+
         return new AccountRecord
+
         {
+
             UserId = account.UserId,
+
             Uid = account.Uid,
+
             Username = account.Username,
+
             PasswordSalt = account.PasswordSalt.ToArray(),
+
             PasswordHash = account.PasswordHash.ToArray(),
+
             PasswordIterations = account.PasswordIterations,
+
             DisplayName = account.DisplayName,
+
             AvatarId = account.AvatarId,
+
             ProfileCompleted = account.ProfileCompleted
+
         };
+
     }
+
+}
+
+/// <summary>
+
+/// Result status when completing a user profile.
+
+/// </summary>
+
+public enum ProfileUpdateStatus
+
+{
+
+    Success,
+
+    UserNotFound,
+
+    AlreadyCompleted,
+
+    InvalidName,
+
+    InvalidAvatar,
+
+    StorageError
+
 }
