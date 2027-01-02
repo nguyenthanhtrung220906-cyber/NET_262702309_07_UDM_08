@@ -485,10 +485,12 @@ public sealed class TcpServerService : IAsyncDisposable
         }
         finally
         {
+            // Luôn dọn đúng phiên này khi EOF/lỗi/disconnect
             RemoveClient(registration);
         }
     }
 
+    // Đọc packet; EOF/lỗi socket chỉ kết thúc phiên này
     private async Task RunSessionLoopAsync(
         ClientSession session,
         CancellationToken cancellationToken)
@@ -518,6 +520,10 @@ public sealed class TcpServerService : IAsyncDisposable
                 break;
             }
             catch (IOException)
+            {
+                break;
+            }
+            catch (SocketException)
             {
                 break;
             }
@@ -556,7 +562,6 @@ public sealed class TcpServerService : IAsyncDisposable
                     TryGetRequestId(payload),
                     cancellationToken);
 
-                // Version không hỗ trợ thì đóng kết nối
                 if (unsupportedVersion)
                 {
                     break;
@@ -609,6 +614,25 @@ public sealed class TcpServerService : IAsyncDisposable
             : null;
     }
 
+    // Gửi SERVER_SHUTDOWN tới một phiên
+    private static async Task NotifyShutdownAsync(
+        ClientSession session,
+        Packet shutdownPacket)
+    {
+        try
+        {
+            await session.SendPacketAsync(
+                shutdownPacket,
+                CancellationToken.None);
+        }
+        catch
+        {
+            // Client có thể đã ngắt kết nối
+        }
+    }
+
+    // Dừng Server: ngừng nhận Client mới,
+    // báo SERVER_SHUTDOWN, sau đó hủy và dọn phiên
     private async Task StopCoreAsync()
     {
         TcpListener? listener;
@@ -622,24 +646,17 @@ public sealed class TcpServerService : IAsyncDisposable
             acceptLoopTask = _acceptLoopTask;
         }
 
-        try
-        {
-            serverCancellation?.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Đã giải phóng
-        }
-
+        // Ngừng nhận Client mới trước
         try
         {
             listener?.Stop();
         }
         catch (ObjectDisposedException)
         {
-            // Đã dừng
+            // Listener đã dừng
         }
 
+        // Chờ vòng nhận kết nối kết thúc
         if (acceptLoopTask is not null)
         {
             try
@@ -648,13 +665,55 @@ public sealed class TcpServerService : IAsyncDisposable
             }
             catch
             {
-                // Lỗi đã báo qua event
+                // Vẫn tiếp tục cleanup
             }
         }
 
         ClientRegistration[] registrations =
             _clients.Values.ToArray();
 
+        // Gửi SERVER_SHUTDOWN trước khi hủy vòng đọc
+        if (registrations.Length > 0)
+        {
+            Packet shutdownPacket =
+                PacketSerializer.CreatePacket(
+                    MessageType.ServerShutdown,
+                    new ServerShutdownPayload
+                    {
+                        Reason = "Server đang tắt."
+                    });
+
+            Task[] notifyTasks =
+                registrations
+                    .Select(registration =>
+                        NotifyShutdownAsync(
+                            registration.Session,
+                            shutdownPacket))
+                    .ToArray();
+
+            try
+            {
+                await Task.WhenAll(notifyTasks)
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // Một Client lỗi hoặc quá thời gian
+                // vẫn tiếp tục tắt Server
+            }
+        }
+
+        // Sau khi báo shutdown mới hủy các tác vụ phiên
+        try
+        {
+            serverCancellation?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Token đã được giải phóng
+        }
+
+        // Đóng từng phiên
         foreach (ClientRegistration registration
                  in registrations)
         {
@@ -676,12 +735,9 @@ public sealed class TcpServerService : IAsyncDisposable
         {
             Task[] handlerTasks =
                 registrations
-                    .Select(
-                        registration =>
-                            registration.HandlerTask)
-                    .Where(
-                        task =>
-                            task is not null)
+                    .Select(registration =>
+                        registration.HandlerTask)
+                    .Where(task => task is not null)
                     .Cast<Task>()
                     .ToArray();
 
@@ -690,8 +746,7 @@ public sealed class TcpServerService : IAsyncDisposable
                 try
                 {
                     await Task.WhenAll(handlerTasks)
-                        .WaitAsync(
-                            TimeSpan.FromSeconds(5));
+                        .WaitAsync(TimeSpan.FromSeconds(5));
                 }
                 catch (TimeoutException)
                 {
@@ -701,10 +756,22 @@ public sealed class TcpServerService : IAsyncDisposable
         }
         finally
         {
+            // Dọn lần cuối; RemoveClient an toàn khi gọi lặp
             foreach (ClientRegistration registration
                      in registrations)
             {
-                RemoveClient(registration);
+                try
+                {
+                    RemoveClient(registration);
+                }
+                catch (Exception exception)
+                {
+                    RaiseClientFaulted(
+                        new ClientFaultedEventArgs(
+                            registration.ConnectionId,
+                            registration.Session.RemoteEndPoint,
+                            exception));
+                }
             }
 
             StateChange? stoppedChange;
@@ -727,6 +794,7 @@ public sealed class TcpServerService : IAsyncDisposable
         }
     }
 
+    // Xóa đúng phiên khỏi danh sách và SessionManager
     private void RemoveClient(
         ClientRegistration registration)
     {

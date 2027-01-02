@@ -18,11 +18,9 @@ public sealed class SessionManager
 
     private readonly object _accountLock = new();
 
-    // Khóa broadcast USER_LIST
     private readonly SemaphoreSlim _broadcastLock =
         new(1, 1);
 
-    // Revision của danh sách online
     private long _revision;
 
     public int Count => _sessions.Count;
@@ -33,7 +31,6 @@ public sealed class SessionManager
     public long Revision =>
         Interlocked.Read(ref _revision);
 
-    // Đăng ký phiên
     public bool Register(ClientSession session)
     {
         ArgumentNullException.ThrowIfNull(session);
@@ -57,7 +54,8 @@ public sealed class SessionManager
             out session);
     }
 
-    // Xóa phiên, giải phóng tài khoản
+    // Xóa đúng phiên theo ConnectionId,
+    // chỉ giải phóng tài khoản nếu reservation thuộc phiên này
     public bool Remove(
         Guid connectionId,
         out ClientSession? session)
@@ -102,7 +100,6 @@ public sealed class SessionManager
         return _sessions.Values.ToArray();
     }
 
-    // Giữ chỗ tài khoản, đánh dấu đã xác thực
     public bool TryReserveAccount(
         Guid connectionId,
         Guid userId)
@@ -151,7 +148,6 @@ public sealed class SessionManager
         }
     }
 
-    // Lưu thông tin công khai của người dùng
     public bool TrySetUserInfo(
         Guid connectionId,
         UserInfo userInfo)
@@ -173,8 +169,6 @@ public sealed class SessionManager
         return session.TrySetUserInfo(userInfo);
     }
 
-    // Chuyển phiên sang Ready và broadcast danh sách online
-    // Gọi sau khi đã gửi LOGIN_OK hoặc PROFILE_OK
     public bool TryMarkReady(Guid connectionId)
     {
         if (!_sessions.TryGetValue(
@@ -194,7 +188,6 @@ public sealed class SessionManager
         return true;
     }
 
-    // Lưu UserInfo và chuyển Ready
     public bool TryMarkReady(
         Guid connectionId,
         UserInfo userInfo)
@@ -207,7 +200,6 @@ public sealed class SessionManager
         return TryMarkReady(connectionId);
     }
 
-    // Giải phóng tài khoản nhưng giữ phiên
     public bool TryReleaseAccount(Guid connectionId)
     {
         bool wasReady = false;
@@ -262,7 +254,6 @@ public sealed class SessionManager
         return _accountReservations.ContainsKey(userId);
     }
 
-    // Tìm phiên đã xác thực
     public bool TryGetAuthenticatedSession(
         Guid userId,
         out ClientSession? session)
@@ -283,7 +274,6 @@ public sealed class SessionManager
         return false;
     }
 
-    // Tìm phiên Ready (đang online)
     public bool TryGetReadySession(
         Guid userId,
         out ClientSession? session)
@@ -309,7 +299,6 @@ public sealed class SessionManager
         return TryGetReadySession(userId, out _);
     }
 
-    // Tạo snapshot và gửi USER_LIST cho các phiên Ready
     public async Task BroadcastUserListAsync(
         CancellationToken cancellationToken = default)
     {

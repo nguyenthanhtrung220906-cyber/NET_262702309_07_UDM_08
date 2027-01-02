@@ -275,7 +275,7 @@ public sealed class ClientSession : IDisposable
         }
     }
 
-    // Đóng phiên
+    // Đóng phiên và giải phóng stream/socket
     public void Close()
     {
         lock (_stateLock)
@@ -350,7 +350,7 @@ public sealed class ClientSession : IDisposable
         }
         catch
         {
-            // Bỏ qua
+            // Bỏ qua lỗi socket đã đóng
         }
 
         try
@@ -359,7 +359,7 @@ public sealed class ClientSession : IDisposable
         }
         catch
         {
-            // Bỏ qua
+            // Bỏ qua lỗi socket đã đóng
         }
     }
 
